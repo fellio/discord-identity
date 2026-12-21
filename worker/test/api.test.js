@@ -59,6 +59,51 @@ test("landing page, API document, health, and legacy redirects", async () => {
   assert.equal(docs.response.headers.get("location"), "/");
 });
 
+test("TLS impersonation metadata", async () => {
+  const tls = await call("/api/v1/tls/chrome-windows");
+  assert.equal(tls.response.status, 200);
+  assert.equal(tls.body.profile.id, "chrome-windows");
+  assert.equal(tls.body.tls.profile_target, "chrome154");
+  assert.equal(tls.body.tls.recommended_backend, "impit");
+  assert.equal(tls.body.tls.recommended_target, "chrome155");
+  assert.equal(tls.body.tls.backends.impit.target, "chrome155");
+  assert.equal(tls.body.tls.backends.curl_cffi.target, "chrome154");
+  assert.equal(tls.body.tls.backends.primp.target, "chrome_154");
+  assert.equal(tls.body.tls.backends.primp.options.impersonate_os, "windows");
+  assert.equal(tls.body.tls.backends.rnet.target, "Chrome137");
+  assert.equal(tls.body.tls.backends.wreq.target, "Chrome154");
+  assert.equal(tls.body.tls.backends.tls_client.target, "chrome_152");
+  assert.match(tls.body.tls.note, /Cloudflare Workers cannot change/);
+
+  const safari = await call("/api/v1/tls/safari-macos");
+  assert.equal(safari.body.tls.recommended_backend, "curl_cffi");
+  assert.equal(safari.body.tls.backends.impit, null);
+  assert.equal(safari.body.tls.backends.primp.target, "safari_26.4");
+  assert.equal(safari.body.tls.backends.primp.options.impersonate_os, "macos");
+
+  const android = await call("/api/v1/tls/discord-android");
+  assert.equal(android.body.tls.recommended_backend, "curl_cffi");
+  assert.equal(android.body.tls.backends.impit.target, "chrome131");
+  assert.equal(android.body.tls.backends.wreq.target, "OkHttp5");
+  assert.equal(android.body.tls.backends.tls_client.target, "okhttp4_android_13");
+
+  const byQuery = await call("/api/v1/tls?profile=iphone");
+  assert.equal(byQuery.response.status, 200);
+  assert.equal(byQuery.body.profile.id, "discord-ios");
+
+  const missing = await call("/api/v1/tls");
+  assert.equal(missing.response.status, 400);
+  assert.equal(missing.body.error, "profile_required");
+
+  const identity = await call("/api/v1/identity/chrome-windows");
+  assert.equal(identity.body.tls.recommended_backend, "impit");
+  assert.equal(identity.body.tls.backends.curl_cffi.target, "chrome154");
+  const properties = await call("/api/v1/properties/chrome-windows");
+  assert.equal(properties.body.tls.recommended_backend, "impit");
+  const detail = await call("/api/v1/profiles/chrome-windows");
+  assert.equal(detail.body.tls.recommended_backend, "impit");
+});
+
 test("profile list and filters", async () => {
   const all = await call("/api/v1/profiles");
   assert.equal(all.response.status, 200);
@@ -248,6 +293,10 @@ test("custom user_agent derives a matching profile", async () => {
   assert.equal(body.properties.browser_version, "142.0.0.0");
   assert.equal(body.properties.browser_user_agent, ua);
   assert.equal(body.tls_impersonate, "chrome142");
+  assert.equal(body.tls.recommended_backend, "impit");
+  assert.equal(body.tls.recommended_target, "chrome142");
+  assert.equal(body.tls.backends.curl_cffi.target, "chrome142");
+  assert.equal(body.tls.backends.impit.target, "chrome142");
   assert.equal(body.metadata.profile_source, "user_agent");
   assert.equal(body.metadata.user_agent_overridden, true);
   assert.equal(body.metadata.xsp_overridden, false);

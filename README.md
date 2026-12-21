@@ -278,14 +278,16 @@ A public, **API-key-free and Discord-token-free** identity/properties API is imp
   - `GET /api/v1/health`
   - `GET /api/v1/profiles` (`?kind=web|desktop|mobile_app`, `?platform=windows`, `?family=chrome`)
   - `GET /api/v1/profiles/:profile`
+  - `GET /api/v1/tls/:profile` — per-backend TLS impersonation targets
   - `GET|POST /api/v1/properties/:profile` (also `/api/v2/properties/:profile`)
   - `GET|POST /api/v1/identity/:profile` (also `/api/v1/identity` with `?profile=` or body `profile`)
 - Returns `properties`, `encoded`, `headers`, and `gateway` (URL, upgrade headers, IDENTIFY without token, OP40/OP41).
+- Returns a `tls` object with per-backend impersonation targets (`curl_cffi`, `impit`, `primp`, `rnet`, `wreq`, `tls_client`), recommended backend/target, and default priority. Cloudflare Workers cannot change their outbound TLS fingerprint; use these targets with the local Python `create_tls_session()`.
 - **Custom UA / XSP:** pass `user_agent` to derive a matching profile and recompute version, client hints, and TLS target. `xsp` / `super_properties` / `xsp_b64` override arbitrary X-Super-Properties fields (reflected in `properties`, `encoded`, headers, and IDENTIFY). Use an explicit `profile` for Brave / Vivaldi / Chromium or other UA-ambiguous cases.
 - **Never handles tokens or cookies:** no `Authorization`/`Cookie` in responses; query/body fields `token`, `authorization`, `cookie(s)`, `access_token`, `handoff_token`, etc. are rejected with `400`. Handoff endpoints are intentionally not exposed on the public Worker.
 - Stateless: to keep one coherent session across calls, pass back `client_launch_id`, `launch_signature`, `client_heartbeat_session_id`, `device_vendor_id`, and `initialization_timestamp`. The caller is responsible for the 30-minute heartbeat rotation.
 - Profile catalog: the 60 Python profiles are exported to `src/profiles.js`; after catalog changes run `cd worker && npm run export`.
-- Verification: `cd worker && npm test` runs **87 tests** (all 60 profiles Python parity + all 60 UA round-trips + API/UA/XSP tests).
+- Verification: `cd worker && npm test` runs **88 tests** (all 60 profiles Python parity + all 60 UA round-trips + API/UA/XSP/TLS tests).
 - See `worker/README.md` for examples and limitations, and [REPORT.md](REPORT.md) for the detailed verification report.
 
 ## TLS impersonation backends
@@ -481,11 +483,12 @@ print(result.user, bool(result.cookies))
 Unit tests and public bootstrap checks use no Discord user token. The handoff E2E checks below used disposable verification tokens only.
 
 - `python3 -m unittest discover -s tests -v`: **54 tests passed**
-- `cd worker && npm test`: **87 tests passed** (all 60 profiles Python parity + UA round-trip + API/UA/XSP tests)
+- `cd worker && npm test`: **88 tests passed** (all 60 profiles Python parity + UA round-trip + API/UA/XSP/TLS tests)
 - 9-token Chrome 142 matrix (all same UA): 8/9 source tokens alive; all 8 live accounts completed same-profile / 5-hop handoff chains; source Gateway READY 8/8. Edge/Android target Gateway `op9` and `/auth/handoff/exchange` `429` (`retry_after` ~3595.758s) are documented in [REPORT.md](REPORT.md).
 - Follow-up after the rate limit reset (same Chrome 142 tokens): T1–T9 all REST 200; fresh direct Edge and Android handoffs both reached Gateway READY; Edge/Android targets and sources returned REST 200 at +20s/+60s; handoff token reuse returned `429` (`retry_after` 1.451s, then 3596.615s), not `400 TOKEN_INVALID`.
 - Live arbitrary UA/XSP API verification on `https://mee.bar/api`: **981 checks, 0 failures** (60 explicit profiles, 27 derived profiles, 10 custom UAs, XSP overrides, token/cookie rejection).
 - TLS backend verification: `curl_cffi`, `impit`, `primp`, `rnet`, `wreq`, and `tls_client` all completed HTTP/2 requests; Chrome 142 matched JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd` across the backends; `bootstrap_identity()` with `impit` succeeded.
+- Chrome version drift verification (2026-12-21): Chrome 142 tokens used with Chrome 143/149 identities and a handoff-minted Chrome 148 token used with Chrome 149 identity all returned REST 200 and Gateway READY; exact source/target identities remained REST 200 at +10s. Re-running the same matrix with `impit` TLS impersonation gave the same result (note Chrome 148/149 map to `chrome142` under `impit`). Details in [REPORT.md](REPORT.md).
 - `cordapi.dolfi.es` GET/POST: build 698700, full properties returned
 - `api.sockets.lol/discord/build`, `/discord/scraped`, `/browsers`: success
 - Web bootstrap:

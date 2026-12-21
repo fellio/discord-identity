@@ -17,6 +17,7 @@ import {
 } from "./identity.js";
 import { encodeSuperProperties } from "./properties.js";
 import { LANDING_HTML } from "./landing.js";
+import { buildTlsInfo } from "./tls.js";
 import {
   UserAgentError,
   applyUserAgentToProfile,
@@ -335,6 +336,7 @@ function buildPropertiesResponse(profile, identity, metadataExtra = {}) {
     }),
     gateway_headers: identity.gatewayConnectHeaders(),
     tls_impersonate: profile.tls_impersonate,
+    tls: buildTlsInfo(profile),
     metadata: buildMetadata(profile, metadataExtra),
   };
 }
@@ -374,6 +376,7 @@ function buildIdentityResponse(profile, identity, metadataExtra = {}) {
       time_spent: identity.timeSpentPayload(),
     },
     tls_impersonate: profile.tls_impersonate,
+    tls: buildTlsInfo(profile),
     extra_gateway_properties: profile.extra_gateway_properties || {},
     metadata: buildMetadata(profile, metadataExtra),
   };
@@ -428,6 +431,7 @@ function rootDocument(url) {
       health: "GET /api/v1/health",
       profiles: "GET /api/v1/profiles?kind=&platform=&family=",
       profile: "GET /api/v1/profiles/:profile",
+      tls: "GET /api/v1/tls/:profile",
       properties:
         "GET|POST /api/v1/properties/:profile (alias: /api/v2/properties/:profile); also GET|POST /api/v1/properties",
       identity:
@@ -537,7 +541,28 @@ async function handle(request) {
       const aliases = Object.entries(listAliases())
         .filter(([, target]) => target === profile.id)
         .map(([alias]) => alias);
-      return jsonResponse({ profile, describe: describeProfile(profile), aliases });
+      return jsonResponse({
+        profile,
+        describe: describeProfile(profile),
+        aliases,
+        tls: buildTlsInfo(profile),
+      });
+    }
+    return errorResponse(404, "not_found", "Not found");
+  }
+  if (segments[0] === "v1" && segments[1] === "tls") {
+    if (!isGet) return methodNotAllowed("GET, OPTIONS");
+    if (segments.length === 3) {
+      const profile = getProfile(segments[2]);
+      return jsonResponse({ profile: describeProfile(profile), tls: buildTlsInfo(profile) });
+    }
+    if (segments.length === 2) {
+      const profileId = url.searchParams.get("profile");
+      if (!profileId) {
+        throw new HttpError(400, "profile_required", "A profile id/alias is required");
+      }
+      const profile = getProfile(profileId);
+      return jsonResponse({ profile: describeProfile(profile), tls: buildTlsInfo(profile) });
     }
     return errorResponse(404, "not_found", "Not found");
   }

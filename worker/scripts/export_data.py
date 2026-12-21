@@ -13,6 +13,45 @@ sys.path.insert(0, str(ROOT))
 
 from discord_identity import Identity  # noqa: E402
 from discord_identity.catalog import ALIASES, PROFILES  # noqa: E402
+from discord_identity.transport import (  # noqa: E402
+    DEFAULT_BACKEND_PRIORITY,
+    TLS_BACKENDS,
+    tls_target_for_backend,
+)
+
+
+def tls_target_to_dict(target):
+    if target is None:
+        return None
+    data = {"target": target.target}
+    if target.options:
+        data["options"] = dict(target.options)
+    return data
+
+
+def tls_fixture(profile) -> dict:
+    backends = {
+        backend: tls_target_to_dict(
+            tls_target_for_backend(profile, backend, strict=False)
+        )
+        for backend in TLS_BACKENDS
+    }
+    impit_strict = tls_target_for_backend(profile, "impit", strict=True)
+    curl_target = tls_target_for_backend(profile, "curl_cffi")
+    recommended = impit_strict or curl_target
+    return {
+        "profile_target": profile.tls_impersonate,
+        "recommended_backend": "impit" if impit_strict else "curl_cffi",
+        "recommended_target": (
+            recommended.target if recommended else profile.tls_impersonate
+        ),
+        "default_priority": list(DEFAULT_BACKEND_PRIORITY),
+        "backends": backends,
+        "note": (
+            "Cloudflare Workers cannot change their outbound TLS fingerprint. "
+            "Use these targets with the local Python client create_tls_session()."
+        ),
+    }
 
 
 def profile_to_dict(profile) -> dict:
@@ -92,6 +131,7 @@ def main() -> None:
             "gateway_url": identity.gateway_url(),
             "qos_heartbeat": identity.qos_heartbeat_payload(),
             "time_spent": identity.time_spent_payload(),
+            "tls": tls_fixture(profile),
         }
 
     (worker_dir / "test").mkdir(parents=True, exist_ok=True)

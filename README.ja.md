@@ -278,14 +278,16 @@ HTTP レスポンスは gzip/deflate/zstd をデコードします。urllib 経�
   - `GET /api/v1/health`
   - `GET /api/v1/profiles`（`?kind=web|desktop|mobile_app`、`?platform=windows`、`?family=chrome`）
   - `GET /api/v1/profiles/:profile`
+  - `GET /api/v1/tls/:profile` — バックエンド別 TLS 偽装ターゲット
   - `GET|POST /api/v1/properties/:profile`（`/api/v2/properties/:profile` も同じ）
   - `GET|POST /api/v1/identity/:profile`（`/api/v1/identity` + `?profile=` / body `profile` も可）
 - `properties` / `encoded` / `headers` / `gateway`（URL、upgrade headers、token を除いた IDENTIFY、OP40/OP41）を返します。
+- `tls` オブジェクトでバックエンド別の偽装ターゲット（`curl_cffi`、`impit`、`primp`、`rnet`、`wreq`、`tls_client`）、推奨バックエンド/ターゲット、デフォルト優先順を返します。Cloudflare Workers は自身の送信 TLS fingerprint を変更できないため、ローカル Python の `create_tls_session()` でこれらのターゲットを使用してください。
 - **任意 UA / XSP 対応**: `user_agent` を渡すと UA から profile を導出し、バージョン・client hints・TLS target を再計算します。`xsp` / `super_properties` / `xsp_b64` で XSP の任意フィールドを上書きできます（`properties` / `encoded` / headers / IDENTIFY に反映）。Brave / Vivaldi / Chromium など UA だけでは判別できないものは `profile` を明示します。
 - **token / Cookie は扱いません**: `Authorization` / `Cookie` はレスポンスに含めず、query/body の `token`、`authorization`、`cookie(s)`、`access_token`、`handoff_token` などは `400` で拒否します。handoff API は公開 Worker には置いていません。
 - ステートレスなので、同じセッションを継続する場合はレスポンスの `identity` フィールド（`client_launch_id`、`launch_signature`、`client_heartbeat_session_id`、`device_vendor_id`、`initialization_timestamp`）を次のリクエストに渡します。heartbeat の 30 分ローテーションは呼び出し側の責任です。
 - profile カタログは Python 版の 60 profile を `src/profiles.js` に export しています。カタログ変更後は `cd worker && npm run export` で再生成します。
-- 検証: `cd worker && npm test` で **87 tests**（全60 profile の Python パリティ + 全60 profile の UA round-trip + API/UA/XSP テスト）。
+- 検証: `cd worker && npm test` で **88 tests**（全60 profile の Python パリティ + 全60 profile の UA round-trip + API/UA/XSP/TLS テスト）。
 - 詳細・レスポンス例・制限は `worker/README.ja.md`、検証の詳細レポートは [REPORT.ja.md](REPORT.ja.md) を参照してください。
 
 ## TLS 偽装バックエンド
@@ -485,11 +487,12 @@ print(result.user, bool(result.cookies))
 単体テストと公開 bootstrap 検証では Discord のユーザートークンを使用していません。以下の handoff E2E 検証は、使い捨ての検証用トークンのみを使用しています。
 
 - `python3 -m unittest discover -s tests -v`: **54 tests passed**
-- `cd worker && npm test`: **87 tests passed**（全60 profile の Python パリティ + UA round-trip + API/UA/XSP テスト）
+- `cd worker && npm test`: **88 tests passed**（全60 profile の Python パリティ + UA round-trip + API/UA/XSP/TLS テスト）
 - 9トークン Chrome 142 マトリクス（全トークン同一 UA）: 9件中8件が生存、生存8アカウントすべてで same-profile / 5ホップ連鎖 handoff 成功、source Gateway READY 8/8。Edge / Android ターゲットの Gateway `op9` と `/auth/handoff/exchange` の `429`（`retry_after` 約3595.758秒）は [REPORT.ja.md](REPORT.ja.md) に記載。
 - レート制限解除後の追検証（同じ Chrome 142 トークン）: T1〜T9 すべて REST 200、Edge / Android への新規直接 handoff は両方とも Gateway READY、Edge / Android の target / source は +20秒/+60秒とも REST 200、handoff token 再利用は `400 TOKEN_INVALID` ではなく `429`（`retry_after` 1.451秒、その後 3596.615秒）。
 - `https://mee.bar/api` の任意 UA / XSP 実 API 検証: **981 チェック、失敗 0**（60 profile 明示、27 派生、10 カスタム UA、XSP 上書き、token/Cookie 拒否）。
 - TLS バックエンド検証: `curl_cffi`、`impit`、`primp`、`rnet`、`wreq`、`tls_client` すべてが HTTP/2 リクエストに成功。Chrome 142 は全バックエンドで JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd` に一致。`impit` での `bootstrap_identity()` も成功。
+- Chrome バージョン差検証（2026-12-21）: Chrome 142 token を Chrome 143/149 identity で使用したケースと、handoff で作成した Chrome 148 token を Chrome 149 identity で使用したケースはすべて REST 200 / Gateway READY。exact source/target identity も +10秒後まで REST 200。同じマトリクスを `impit` TLS 偽装でも再検証し、同結果でした（Chrome 148/149 は `impit` では `chrome142` に対応）。詳細は [REPORT.ja.md](REPORT.ja.md)。
 - `cordapi.dolfi.es` GET/POST: build 698700、完全な properties を取得
 - `api.sockets.lol/discord/build`、`/discord/scraped`、`/browsers`: 成功
 - Web bootstrap:

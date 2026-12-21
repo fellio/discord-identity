@@ -16,6 +16,7 @@ import {
   generateLaunchSignature,
   secChUa,
 } from "../src/properties.js";
+import { buildTlsInfo } from "../src/tls.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fixtures = JSON.parse(
@@ -62,6 +63,7 @@ for (const [profileId, expected] of Object.entries(fixtures.profiles)) {
     assert.equal(identity.gatewayUrl(), expected.gateway_url);
     assert.deepStrictEqual(identity.qosHeartbeatPayload(), expected.qos_heartbeat);
     assert.deepStrictEqual(identity.timeSpentPayload(), expected.time_spent);
+    assert.deepStrictEqual(buildTlsInfo(getProfile(profileId)), expected.tls);
   });
 }
 

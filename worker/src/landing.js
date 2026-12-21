@@ -480,6 +480,7 @@ curl -s https://mee.bar/api/v1/health | jq</code></pre>
               <tr><td><span class="pill get">GET</span></td><td><code>/api/v1/health</code></td><td>Health check</td></tr>
               <tr><td><span class="pill get">GET</span></td><td><code>/api/v1/profiles</code></td><td>Profile list; filters: <code>kind</code>, <code>platform</code>, <code>family</code></td></tr>
               <tr><td><span class="pill get">GET</span></td><td><code>/api/v1/profiles/:profile</code></td><td>Profile details (aliases supported)</td></tr>
+              <tr><td><span class="pill get">GET</span></td><td><code>/api/v1/tls/:profile</code></td><td>Per-backend TLS impersonation targets (<code>?profile=</code> also supported)</td></tr>
               <tr><td><span class="pill get">GET</span> <span class="pill post">POST</span></td><td><code>/api/v1/properties/:profile</code></td><td>XSP / encoded / headers / gateway headers (also <code>/api/v2/properties/:profile</code>)</td></tr>
               <tr><td><span class="pill get">GET</span> <span class="pill post">POST</span></td><td><code>/api/v1/properties</code></td><td>Select with <code>?profile=</code> or body <code>profile</code></td></tr>
               <tr><td><span class="pill get">GET</span> <span class="pill post">POST</span></td><td><code>/api/v1/identity/:profile</code></td><td>Full identity: REST headers, Gateway headers, IDENTIFY, QoS, time-spent</td></tr>
@@ -588,6 +589,11 @@ curl -s -X POST https://mee.bar/api/v1/identity \\
       <section id="tls">
         <h2>TLS impersonation</h2>
         <p>The Python library and CLI support multiple TLS/HTTP2 impersonation engines. <code>auto</code> prefers <code>impit</code> where it supports the profile and falls back to <code>curl_cffi</code>.</p>
+        <p>Every identity, properties, and profile-detail response includes a <code>tls</code> object with per-backend targets. You can also fetch it directly from <code>/api/v1/tls/:profile</code>. Cloudflare Workers cannot change their own outbound TLS ClientHello; use these targets with the local Python client <code>create_tls_session()</code>.</p>
+        <div class="code-block">
+          <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>curl -s https://mee.bar/api/v1/tls/chrome-windows | jq .tls</code></pre>
+        </div>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Backend</th><th>Extra</th><th>Notes</th></tr></thead>

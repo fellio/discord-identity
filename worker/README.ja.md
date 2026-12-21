@@ -26,6 +26,7 @@ API ベース URL: `https://mee.bar/api`
 | `GET` | `/api/v1/health` | ヘルスチェック |
 | `GET` | `/api/v1/profiles` | profile 一覧。`?kind=web\|desktop\|mobile_app`、`?platform=windows`、`?family=chrome` で絞り込み |
 | `GET` | `/api/v1/profiles/:profile` | profile 詳細（alias 可） |
+| `GET` | `/api/v1/tls/:profile` | バックエンド別 TLS 偽装ターゲット（`?profile=` も可） |
 | `GET` / `POST` | `/api/v1/properties/:profile` | `properties` / `encoded` / `headers` / `gateway_headers` など（`/api/v2/properties/:profile` も同じ） |
 | `GET` / `POST` | `/api/v1/identity/:profile` | identity 全体（REST headers、Gateway headers、IDENTIFY、QoS、time-spent など） |
 | `GET` / `POST` | `/api/v1/identity` | `?profile=` または body の `profile` で指定 |
@@ -153,6 +154,20 @@ curl -s -X POST https://mee.bar/api/v1/identity \
 - `user_agent` を明示した場合、レスポンスの `metadata` に `profile_source` / `user_agent_overridden` / `xsp_overridden` が入ります。
 - UA だけでは判別できないもの（Brave / Vivaldi / Chromium のブランド、Desktop の release channel、iPad の OS version など）は `profile` を明示してください。未知の UA を `profile` 付きで渡した場合は UA 文字列のみ上書きされ、ブラウザバージョンや client hints は profile の値のままです。
 
+## TLS 偽装メタデータ
+
+identity / properties / profile 詳細のレスポンスには、バックエンド別の TLS 偽装ターゲットを含む `tls` オブジェクトが入ります。単独でも取得できます:
+
+```bash
+curl -s https://mee.bar/api/v1/tls/chrome-windows | jq .tls
+```
+
+- `profile_target`: `curl_cffi` が使うカタログ上の `tls_impersonate` 値。
+- `recommended_backend` / `recommended_target`: `auto` 選択（対応する profile では `impit`、それ以外は `curl_cffi`）。
+- `backends`: `{ curl_cffi, impit, primp, rnet, wreq, tls_client }` のターゲット。非対応は `null`。
+- `default_priority`: Python クライアントのバックエンドフォールバック順。
+- `note`: Cloudflare Workers は自身の送信 TLS ClientHello を変更できません。ローカル Python クライアントの `create_tls_session()` でこれらのターゲットを使用してください。
+
 ## テスト
 
 ```bash
@@ -164,3 +179,4 @@ npm test
 - UA パーサーはカタログに含まれるブラウザ/クライアント形式を対象にしています。未知の UA は `profile` 付きでのみ文字列上書きできます。
 - token / Cookie を扱う handoff API は意図的に含めていません。handoff はローカル CLI / Python API で、使い捨てアカウントと明示的な許可のもと実行してください。
 - 返すのは identity / headers / properties のスナップショットです。Discord への実際のリクエストや token の検証は行いません。
+- Cloudflare Workers は自身の送信 TLS fingerprint を変更できないため、API ではローカルクライアント向けの TLS 偽装ターゲット情報のみを提供します。

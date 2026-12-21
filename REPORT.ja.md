@@ -37,6 +37,7 @@
    - API の token / Cookie 拒否、CORS、UA 導出、XSP 上書きをテスト済み
 6. 実トークンを使い、API が生成した Chrome 142 headers で `/users/@me`、`/auth/handoff`、Desktop への exchange まで成功しました。9 トークン検証でも、T2〜T9 の source 確認と handoff create に API 生成 headers を使用しました。
 7. 以前の「Chrome 由来 handoff token は失効する」という観測は、少なくとも今回の検証では再現しませんでした。当時は UA / client hints / XSP / TLS の不一致が原因だった可能性があります。ただし検証は 8 アカウント・限定的な時間範囲であり、普遍的な保証ではありません。
+8. Chrome バージョン差の調査: 公開報告はクロスクライアントや UA/TLS のバージョン乖離を警告していますが、Chrome 148 vs 149 を直接検証した報告は見つかりませんでした。提供された Chrome 142 トークンと handoff で作成した Chrome 148 トークンを使い、Chrome 143/149 identity および 148 → 149 を検証したところ、すべて REST 200 かつ Gateway READY、exact source/target identity も +10秒後まで 200 でした。今回の検証ではバージョン差単独による失効は観測されませんでした。詳細はセクション 10。
 
 ---
 
@@ -406,6 +407,7 @@ T2〜T9 の各アカウントで、`Chrome 142 → Desktop → Firefox → Edge 
 
 4. **他 UA / バージョンでの検証**
    - Chrome 142 以外の Chrome、Edge、Firefox、Safari、Desktop channel、Phoenix、Android / iOS 実トークン。
+   - 隣接 Chrome バージョンの実ブラウザログイントークン（例: Chrome 148 → 149）と +10秒を超える長期安定性。
    - `mee.bar/api` の `user_agent` / `xsp` モードで生成した headers が実トークンで使えるか。
 5. **エラー系**
    - IP 不一致（proxy）、期限切れ handoff token、key 形式不正、Content-Type 不正。
@@ -464,6 +466,79 @@ curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \
 
 ---
 
+## 10. Chrome バージョン差の検証（Chrome 148 → 149）
+
+### 10.1 調査テーマ
+
+Chrome 148 で取得したトークンを、Chrome 149 の identity で使う／ログインするとどうなるか。
+
+### 10.2 公開情報の調査
+
+- **[dolfies/discord.py-self#954](https://github.com/dolfies/discord.py-self/issues/954)**（2026-12-19 作成、2026-12-21 更新）: クライアント identity が発行元と一致しない場合のトークン失効を報告。Brave 159 トークンを Chrome 160 identity で使う例、Desktop トークンを Chrome web identity で使う例、Firefox トークンを Chrome として提示する例など。UA、`Sec-CH-UA`、XSP、Cookie、Gateway IDENTIFY、TLS を一致させることを推奨。
+  - **aamiaa** のコメント（2026-12-19）は **API のみ**の検証として、XSP `browser` の変更はトークンを失効させ、XSP `os` と IP の同時変更も失効させた一方、User-Agent、`Sec-CH-UA`、`dcfduid` Cookie、launch signature、session ID、build number、**browser version** などの変更では失効しなかった（IP を同じステップで変えても）と報告。
+- **[Demonic1594/better.py-self#39](https://github.com/Demonic1594/better.py-self/issues/39)**（2026-11-26）: Chrome 159 UA を `chrome152` TLS fingerprint で提示していたところ、READY の約3秒後にセッションが終了した事例を報告。提示バージョンを TLS プロファイルの上限に合わせると同じアカウントが数時間接続を維持した。著者は相関であり原因証明ではないと明記しつつ、UA/XSP/TLS のバージョン一貫性を強調。
+- **[otnc/discord-join-requests#8](https://github.com/otnc/discord-join-requests/issues/8)**（2026-12-18）: 古い Chrome 131/build 349522 identity を Desktop identity と併用してトークンが失効した事例を記載。同スレッドでは Firefox トークンを Chrome 160 identity で使うと数秒で失効した報告もあり、REST/Gateway で同一 identity を使い、build/version を実行時取得することを推奨。
+- **Chrome 148 と Chrome 149 を直接比較した公開報告は見つかりませんでした。** 完全一致のバージョン検索でも直接の検証結果は出ませんでした。
+- 公開情報全体では、クロスクライアントや UA/TLS のバージョン乖離を警告する傾向がある一方、隣接する Chrome メジャーバージョン差に関する直接証拠は乏しく、API-only の報告に限られています。
+
+### 10.3 提供トークンによる検証
+
+- **トークン:** 以前の Chrome 142 Windows UA セット T1〜T9（4.5 参照）。検証開始時点で 9 個すべて REST `200`。トークンはメモリ内でのみ読み込み、出力・保存していません。
+- **バックエンド:** profile の `tls_impersonate` を使う `curl_cffi`。カタログでは Chrome 142/143 が `chrome142`、Chrome 148/149 が `chrome146` に対応するため、148↔149 テストでは同一 TLS target を使い、UA / client hints / XSP のバージョンフィールドだけを分離して検証。
+- **確認内容:** REST `GET /api/v9/users/@me`、Gateway HELLO op10 → IDENTIFY → READY、ミスマッチ後の exact Chrome 142 REST、+10秒後の再確認。148→149 では T3（Chrome 142 source）から Chrome 148 target へ新規 handoff token を作成し、そのトークンを Chrome 149 identity で使用。
+
+| テスト | トークン | 使用 identity | REST | Gateway | 後の exact identity | +10秒 |
+|---|---|---|---|---|---|---|
+| T1 | Chrome 142 token | Chrome 143 | `200` | READY | `200`（Chrome 142） | `200` |
+| T2 | Chrome 142 token | Chrome 149 | `200` | READY | `200`（Chrome 142） | `200` |
+| T3 | handoff で作成した Chrome 148 token | Chrome 148 → Chrome 149 | `200` / `200` | READY / READY | `200`（Chrome 148） | `200`（148 / 149） |
+| T4 | Chrome 142 token | XSP `browser_version` のみ 149 に変更 | `200` | READY | `200`（Chrome 142） | `200` |
+| T5 | Chrome 142 token | UA/client hints 149、XSP `browser_version` 142 | `200` | READY | `200`（Chrome 142） | `200` |
+
+- 検証後: T1〜T9 すべて REST `200`。T1、T2、T3 の source token は exact Chrome 142 identity で Gateway READY。
+- T3 の source token は Chrome 142 → Chrome 148 → Chrome 149 検証後も REST `200`。
+
+### 10.4 結果
+
+- handoff で作成した **Chrome 148 token を一貫した Chrome 149 identity で使用してもトークンは失効しませんでした**。REST `200`、Gateway READY、ミスマッチ後および +10秒後の exact Chrome 148 identity も `200`、source の Chrome 142 token も `200` のまま。
+- Chrome 142 token も Chrome 143 / Chrome 149 identity で REST `200` + Gateway READY となり、部分的なバージョン不一致（XSP の version のみ、UA/hints の version のみ）でも失効しませんでした。
+- これは aamiaa の「browser version 単独では失効しない」という API-only の観測と整合し、今回の環境では Gateway READY と handoff 由来の Chrome 148 → Chrome 149 ケースにも拡張されました。
+- ただしバージョン差が常に安全とは証明していません:
+  - 今回の「Chrome 148 token」は実際の Chrome 148 ブラウザログインではなく handoff で作成したもの。
+  - 各シナリオは 1 token / 1 アカウント、確認は +10秒まで。
+  - Chrome 148 と 149 は同じ `chrome146` TLS target を使用しており、正確な Chrome 149 TLS profile ではない。
+  - 公開報告ではクロスクライアント不一致や UA/TLS のバージョン乖離が失効と相関する例がある。
+  - 保守的には、可能な限り正確なバージョンと TLS target を一致させ、クロスブラウザ/クロス OS や大きな UA/TLS バージョン乖離を避けるべきです。
+
+### 10.5 Chrome 148 → 149 の答え
+
+今回の検証では、Chrome 148 token を Chrome 149 identity で提示しても**動作し続けました**。REST `200`、Gateway READY、exact Chrome 148 identity も `200`、source session も生存。148 → 149 のバージョン変更単独による即時のトークン失効は観測されませんでした。
+
+「ログイン」が実際の Chrome 148 ブラウザセッションで発行されたトークンを指す場合、その完全一致のシナリオは用意できず、handoff で作成した Chrome 148 token を使用しました。この結果は、検証した経路では Chrome メジャーバージョン1つ分の乖離が許容された証拠として扱い、普遍的な保証とはしないでください。
+
+### 10.6 `impit` TLS 偽装での再検証
+
+同じマトリクスを 2026-12-21 15:14〜15:15 (+0400) に `impit` TLS バックエンド（`create_tls_session(..., backend="impit")`、`handoff_identity(..., backend="impit")`）で再実行しました。
+
+- **TLS フィンガープリント:** Chrome 142 の `impit` は HTTP/2 で JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd` を返し、`curl_cffi` の `chrome142` と一致しました。
+- **ターゲット対応:** Chrome 142/143 は `chrome142` に対応。Chrome 148/149 はカタログ上 `tls_impersonate="chrome146"` ですが、`impit` には `chrome146` がなく、最近傍は `chrome142`（近傍は 142 と 151）です。そのため `impit` の Chrome 148/149 検証は `curl_cffi`（`chrome146`）より大きい TLS バージョン差になりました。
+- **対象範囲:** REST と handoff は `impit` を使用。Gateway IDENTIFY は WebSocket クライアント経由のため、upgrade は `impit` の TLS スタックを使用していません。
+
+| テスト | Token | 使用 identity | TLS target | REST | Gateway | exact identity 後 | +10秒 |
+|---|---|---|---|---|---|---|---|
+| T1 | Chrome 142 token | Chrome 143 | `chrome142` | `200` | READY | `200` (Chrome 142) + READY | `200` |
+| T2 | Chrome 142 token | Chrome 149 | `chrome142` | `200` | READY | `200` (Chrome 142) + READY | `200` |
+| T3 | handoff 作成 Chrome 148 token | Chrome 148 → Chrome 149 | `chrome142` | `200` / `200` | READY / READY | `200` (Chrome 148) | `200` (148/149) |
+| T4 | Chrome 142 token | XSP `browser_version` のみ 149 | `chrome142` | `200` | READY | `200` (Chrome 142) + READY | `200` |
+| T5 | Chrome 142 token | UA/client hints 149、XSP `browser_version` 142 | `chrome142` | `200` | READY | `200` (Chrome 142) + READY | `200` |
+
+- T3 の handoff（Chrome 142 → Chrome 148）は `impit` で成功し、source T3 token も REST `200` のままでした。
+- 検証後: T1〜T9 すべて exact Chrome 142 identity で REST `200`。
+- **一時的な `op9`:** Chrome 149 接続後の exact Chrome 148 再 IDENTIFY で 1 回 Gateway `op9`（REST は `200`）を観測。T7 で同じ 142 → 149 → 142 を繰り返すと最後の exact IDENTIFY が `op9`、T8 の同順序は READY、T7 は 5 秒後の exact Chrome 142 再試行で READY かつ REST `200` でした。急速な再接続時の一時的な Gateway IDENTIFY/セッションの揺らぎと整合し、トークン失効ではありません。
+- **結果:** `impit` TLS 偽装でも結果は変わりませんでした。handoff で作成した Chrome 148 token を Chrome 149 identity で使用しても REST `200` / Gateway READY、exact identity は +10秒後も `200`、T1〜T9 の source token もすべて生存しました。
+
+---
+
 ## 付録 A: API レスポンス主要フィールド
 
 | Field | 内容 |
@@ -479,6 +554,7 @@ curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \
 | `gateway.qos_heartbeat` | OP40 QoS heartbeat payload |
 | `gateway.time_spent` | OP41 time-spent payload |
 | `tls_impersonate` | TLS impersonation target |
+| `tls` | Per-backend TLS impersonation targets, recommended backend/target, and priority |
 | `metadata` | token-free 状態、profile_source、override 状態 |
 
 ## 付録 B: 主なエラーコード
@@ -514,3 +590,6 @@ curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \
 - 2026-12-21: レート制限解除後の追検証を追記。T1〜T9 REST 200、Edge / Android の新規直接 handoff が両方 Gateway READY、Edge / Android の +20秒/+60秒安定性成功、handoff token 再利用は 400 `TOKEN_INVALID` ではなく 429（`retry_after` 1.451秒、その後 3596.615秒）。
 - 2026-12-21: 複数 TLS 偽装バックエンドを追加。対応 profile では `auto` が `impit` を優先し、`curl_cffi`、`primp`、`rnet`、`wreq`、`tls_client` を選択可能に。handoff、seeding、apex、science submit、bootstrap、CLI に統合。全 6 バックエンドが HTTP/2 に成功し、Chrome 142 は同一 JA4 に一致。Python テストは 54 件。
 - 2026-12-21: 公開 API を `/api` 配下に移動し、`/` に docs 風ランディングページを追加。旧 `/v1/*` は `308` で `/api/v1/*` にリダイレクト。
+- 2026-12-21: Chrome バージョン差の調査（Chrome 148 → 149）を追記。公開情報の調査、提供トークンによる Chrome 142→143/149、handoff で作成した Chrome 148→149、部分的な XSP/UA バージョン不一致の検証を実施し、すべて REST 200 / Gateway READY、exact identity も +10秒後まで 200。
+- 2026-12-21: 公開 API に TLS 偽装メタデータを追加（`/api/v1/tls/:profile` および identity / properties / profile 詳細レスポンスの `tls`）。バックエンド別ターゲットと推奨バックエンドを返す。Cloudflare Workers は自身の TLS fingerprint を変更できないため、ローカル Python の `create_tls_session()` 用ターゲットを提供する。
+- 2026-12-21: Chrome バージョン差マトリクスを `impit` TLS 偽装で再検証。REST 200、Gateway READY、exact identity は +10秒後も 200、T1〜T9 すべて生存。Chrome 148/149 は `impit` では `chrome142` に対応（`chrome146` なし）。急速な再 IDENTIFY で一時的な Gateway `op9` を観測したが再試行で解消。

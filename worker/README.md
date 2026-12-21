@@ -26,6 +26,7 @@ API base: `https://mee.bar/api`
 | `GET` | `/api/v1/health` | Health check |
 | `GET` | `/api/v1/profiles` | Profile list; filter with `?kind=web\|desktop\|mobile_app`, `?platform=windows`, `?family=chrome` |
 | `GET` | `/api/v1/profiles/:profile` | Profile details (aliases supported) |
+| `GET` | `/api/v1/tls/:profile` | Per-backend TLS impersonation targets (`?profile=` also supported) |
 | `GET` / `POST` | `/api/v1/properties/:profile` | `properties` / `encoded` / `headers` / `gateway_headers`, etc. (also `/api/v2/properties/:profile`) |
 | `GET` / `POST` | `/api/v1/identity/:profile` | Full identity (REST headers, Gateway headers, IDENTIFY, QoS, time-spent, etc.) |
 | `GET` / `POST` | `/api/v1/identity` | Select with `?profile=` or body `profile` |
@@ -153,6 +154,20 @@ Use query parameters for `GET` and JSON body fields for `POST`.
 - When `user_agent` is provided, the response `metadata` includes `profile_source`, `user_agent_overridden`, and `xsp_overridden`.
 - Use an explicit `profile` for UA-ambiguous cases (Brave / Vivaldi / Chromium brands, Desktop release channels, iPad OS version, etc.). If an unknown UA is passed with `profile`, only the UA string is overridden; browser version and client hints remain the profile's values.
 
+## TLS impersonation metadata
+
+Every identity, properties, and profile-detail response includes a `tls` object with per-backend impersonation targets. You can also fetch it directly:
+
+```bash
+curl -s https://mee.bar/api/v1/tls/chrome-windows | jq .tls
+```
+
+- `profile_target`: catalog `tls_impersonate` value used by `curl_cffi`.
+- `recommended_backend` / `recommended_target`: `auto` selection (`impit` where supported, otherwise `curl_cffi`).
+- `backends`: `{ curl_cffi, impit, primp, rnet, wreq, tls_client }` targets or `null` when unsupported.
+- `default_priority`: backend fallback order used by the Python client.
+- `note`: Cloudflare Workers cannot change their own outbound TLS ClientHello. Use these targets with the local Python client `create_tls_session()`.
+
 ## Tests
 
 ```bash
@@ -164,3 +179,4 @@ npm test
 - The UA parser targets browser/client formats included in the catalog. Unknown UAs can only be applied as string overrides when `profile` is provided.
 - Handoff APIs that require tokens/cookies are intentionally not included. Use the local CLI / Python API with a disposable account and explicit approval.
 - The API returns identity/header/property snapshots only. It does not make Discord requests or validate tokens.
+- Cloudflare Workers cannot customize their outbound TLS fingerprint; the API exposes TLS impersonation targets for local clients instead.
