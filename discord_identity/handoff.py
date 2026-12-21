@@ -12,7 +12,7 @@ from typing import Any, Callable, Mapping, Optional
 from .identity import Identity
 from .properties import compact_json
 from .providers import URLLIB_ACCEPT_ENCODING, decode_body, read_urllib_body
-from .transport import create_curl_session
+from .transport import create_tls_session, normalize_tls_backend
 
 DISCORD_API_BASE = "https://discord.com/api/v9"
 HANDOFF_PATH = "/auth/handoff"
@@ -126,6 +126,7 @@ def _send_once(
     data: bytes,
     timeout: float,
     session: Any,
+    backend: str = "auto",
 ) -> _RawResponse:
     if session is not None:
         response = session.request(
@@ -140,12 +141,14 @@ def _send_once(
         )
 
     try:
-        curl_session = create_curl_session(identity)
+        tls_session = create_tls_session(identity, backend=backend)
     except RuntimeError:
-        curl_session = None
-    if curl_session is not None:
+        if normalize_tls_backend(backend) != "auto":
+            raise
+        tls_session = None
+    if tls_session is not None:
         try:
-            response = curl_session.request(
+            response = tls_session.request(
                 method, url, headers=headers, data=data, timeout=timeout
             )
             return _RawResponse(
@@ -156,7 +159,7 @@ def _send_once(
                 body=_response_bytes(response),
             )
         finally:
-            curl_session.close()
+            tls_session.close()
 
     request_headers = dict(headers)
     if request_headers.get("Accept-Encoding"):
@@ -226,6 +229,7 @@ def _request_with_retries(
     data: bytes,
     *,
     session: Any = None,
+    backend: str = "auto",
     timeout: float = 20.0,
     retries: int = 2,
     sleep: Callable[[float], None] = time.sleep,
@@ -237,8 +241,8 @@ def _request_with_retries(
     last_error: Optional[Exception] = None
     for attempt in range(attempts):
         try:
-            raw = _send_once(identity, method, url, headers, data, timeout, session)
-        except OSError as exc:
+            raw = _send_once(identity, method, url, headers, data, timeout, session, backend)
+        except Exception as exc:
             last_error = exc
             if attempt < attempts - 1:
                 sleep(min(0.5 * (2**attempt), max_retry_wait))
@@ -311,6 +315,7 @@ def create_handoff_token(
     *,
     key: Optional[str] = None,
     session: Any = None,
+    backend: str = "auto",
     timeout: float = 20.0,
     retries: int = 2,
     sleep: Callable[[float], None] = time.sleep,
@@ -333,6 +338,7 @@ def create_handoff_token(
         headers,
         payload,
         session=session,
+        backend=backend,
         timeout=timeout,
         retries=retries,
         sleep=sleep,
@@ -356,6 +362,7 @@ def exchange_handoff_token(
     key: str,
     handoff_token: str,
     session: Any = None,
+    backend: str = "auto",
     timeout: float = 20.0,
     retries: int = 2,
     sleep: Callable[[float], None] = time.sleep,
@@ -382,6 +389,7 @@ def exchange_handoff_token(
         headers,
         payload,
         session=session,
+        backend=backend,
         timeout=timeout,
         retries=retries,
         sleep=sleep,
@@ -410,6 +418,7 @@ def handoff_identity(
     key: Optional[str] = None,
     source_session: Any = None,
     target_session: Any = None,
+    backend: str = "auto",
     timeout: float = 20.0,
     retries: int = 2,
     sleep: Callable[[float], None] = time.sleep,
@@ -420,6 +429,7 @@ def handoff_identity(
         auth_token,
         key=key,
         session=source_session,
+        backend=backend,
         timeout=timeout,
         retries=retries,
         sleep=sleep,
@@ -430,6 +440,7 @@ def handoff_identity(
         key=created.key,
         handoff_token=created.handoff_token,
         session=target_session,
+        backend=backend,
         timeout=timeout,
         retries=retries,
         sleep=sleep,

@@ -19,7 +19,7 @@ from .handoff import (
 from .identity import Identity
 from .render import bootstrap_identity
 from .science import ScienceSession
-from .transport import create_curl_session
+from .transport import TLS_BACKENDS, create_tls_session, resolve_tls_backend, tls_target_for_backend
 
 REDACTED = "<REDACTED>"
 
@@ -40,6 +40,12 @@ def _add_identity_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--fingerprint", help="X-Fingerprint value")
     parser.add_argument("--installation-id", help="X-Installation-ID value")
     parser.add_argument("--refresh", action="store_true", help="refresh versions from public APIs")
+    parser.add_argument(
+        "--tls-backend",
+        choices=("auto",) + TLS_BACKENDS,
+        default="auto",
+        help="TLS impersonation backend (default: auto)",
+    )
 
 
 def _profile_overrides(args: argparse.Namespace) -> dict[str, Any]:
@@ -191,6 +197,7 @@ def cmd_seed(args: argparse.Namespace) -> int:
         login=not args.no_login,
         experiments=not args.no_experiments,
         use_curl=not args.no_curl,
+        backend=args.tls_backend,
     )
     data = {
         "profile": identity.profile.id,
@@ -213,7 +220,9 @@ def cmd_handoff_create(args: argparse.Namespace) -> int:
     if not _require_live_confirm(args):
         return 2
     identity = _make_identity(args)
-    token = create_handoff_token(identity, args.token, key=args.key)
+    token = create_handoff_token(
+        identity, args.token, key=args.key, backend=args.tls_backend
+    )
     data: dict[str, Any] = {
         "profile": identity.profile.id,
         "key": token.key,
@@ -234,6 +243,7 @@ def cmd_handoff_exchange(args: argparse.Namespace) -> int:
         identity,
         key=args.key,
         handoff_token=args.handoff_token,
+        backend=args.tls_backend,
     )
     data: dict[str, Any] = {
         "profile": identity.profile.id,
@@ -258,6 +268,7 @@ def cmd_handoff_flow(args: argparse.Namespace) -> int:
         target_identity,
         args.token,
         key=key,
+        backend=args.tls_backend,
     )
     data: dict[str, Any] = {
         "source_profile": source_identity.profile.id,
@@ -275,13 +286,17 @@ def cmd_handoff_flow(args: argparse.Namespace) -> int:
 
 def cmd_session(args: argparse.Namespace) -> int:
     identity = _make_identity(args)
-    session = create_curl_session(identity)
+    resolved = resolve_tls_backend(identity, args.tls_backend)
+    target = tls_target_for_backend(identity.profile, resolved, strict=False)
+    session = create_tls_session(identity, backend=resolved)
     try:
         print(
             json.dumps(
                 {
                     "profile": identity.profile.id,
                     "tls_impersonate": identity.profile.tls_impersonate,
+                    "backend": resolved,
+                    "tls_target": target.target if target is not None else identity.profile.tls_impersonate,
                     "session": type(session).__name__,
                     "note": "Send identity.rest_headers(token, json_body=...) on each request.",
                 },
@@ -305,6 +320,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         apex=not args.no_apex,
         render_metrics=not args.no_render,
         use_curl=not args.no_curl,
+        tls_backend=args.tls_backend,
         locale=args.locale,
         timezone=args.timezone,
         app_state=args.app_state,
@@ -362,6 +378,7 @@ def cmd_science(args: argparse.Namespace) -> int:
         response = session.submit(
             auth_token=args.token,
             analytics_token=args.analytics_token or "",
+            backend=args.tls_backend,
         )
         print(
             json.dumps(
@@ -411,7 +428,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_seed.add_argument("profile")
     p_seed.add_argument("--no-login", action="store_true")
     p_seed.add_argument("--no-experiments", action="store_true")
-    p_seed.add_argument("--no-curl", action="store_true")
+    p_seed.add_argument("--no-curl", action="store_true", help="use urllib instead of a TLS impersonation session")
     p_seed.add_argument("--show-cookies", action="store_true")
     _add_identity_options(p_seed)
     p_seed.set_defaults(func=cmd_seed)
@@ -471,7 +488,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_identity_options(p_h_flow)
     p_h_flow.set_defaults(func=cmd_handoff_flow)
 
-    p_session = sub.add_parser("session", help="create a curl_cffi session helper")
+    p_session = sub.add_parser("session", help="create a TLS-impersonation session helper")
     p_session.add_argument("profile")
     _add_identity_options(p_session)
     p_session.set_defaults(func=cmd_session)
@@ -485,7 +502,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--no-seed", action="store_true")
     p_boot.add_argument("--no-apex", action="store_true")
     p_boot.add_argument("--no-render", action="store_true")
-    p_boot.add_argument("--no-curl", action="store_true")
+    p_boot.add_argument("--no-curl", action="store_true", help="use urllib instead of a TLS impersonation session")
     _add_identity_options(p_boot)
     p_boot.set_defaults(func=cmd_bootstrap)
 
@@ -522,6 +539,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             ),
             file=sys.stderr,
         )
+        return 1
+    except RuntimeError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
     except KeyError as exc:
         parser.error(str(exc))

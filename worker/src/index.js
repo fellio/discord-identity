@@ -16,6 +16,7 @@ import {
   profileSummary,
 } from "./identity.js";
 import { encodeSuperProperties } from "./properties.js";
+import { LANDING_HTML } from "./landing.js";
 import {
   UserAgentError,
   applyUserAgentToProfile,
@@ -85,6 +86,20 @@ function jsonResponse(data, { status = 200, headers = {} } = {}) {
       "x-content-type-options": "nosniff",
       ...CORS_HEADERS,
       ...headers,
+    },
+  });
+}
+
+function htmlResponse(html) {
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "public, max-age=300",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "strict-origin-when-cross-origin",
+      "content-security-policy":
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     },
   });
 }
@@ -400,22 +415,23 @@ function buildIdentity(requestedProfile, raw) {
 }
 
 function rootDocument(url) {
-  const base = `${url.protocol}//${url.host}`;
+  const base = `${url.protocol}//${url.host}/api`;
   return {
     name: "discord-identity-api",
     version: "1",
+    base_url: base,
     description:
       "Public, token-free Discord client identity/properties API. No API key, Discord token, or cookie is required.",
     token_required: false,
     accepts_tokens_or_cookies: false,
     endpoints: {
-      health: "GET /v1/health",
-      profiles: "GET /v1/profiles?kind=&platform=&family=",
-      profile: "GET /v1/profiles/:profile",
+      health: "GET /api/v1/health",
+      profiles: "GET /api/v1/profiles?kind=&platform=&family=",
+      profile: "GET /api/v1/profiles/:profile",
       properties:
-        "GET|POST /v1/properties/:profile (alias: /api/v2/properties/:profile); also GET|POST /v1/properties",
+        "GET|POST /api/v1/properties/:profile (alias: /api/v2/properties/:profile); also GET|POST /api/v1/properties",
       identity:
-        "GET|POST /v1/identity/:profile; also GET|POST /v1/identity with ?profile= or body.profile",
+        "GET|POST /api/v1/identity/:profile; also GET|POST /api/v1/identity with ?profile= or body.profile",
     },
     options: [
       "locale",
@@ -460,11 +476,34 @@ async function handle(request) {
     return methodNotAllowed("GET, POST, OPTIONS");
   }
 
-  const segments = url.pathname.split("/").filter(Boolean);
+  let segments = url.pathname.split("/").filter(Boolean);
   const isGet = request.method === "GET";
-  const body = request.method === "POST" ? await readBody(request) : null;
 
   if (segments.length === 0) {
+    if (!isGet) return methodNotAllowed("GET, OPTIONS");
+    return htmlResponse(LANDING_HTML);
+  }
+  if (segments[0] === "v1") {
+    const target = `${url.origin}/api${url.pathname}${url.search}`;
+    return new Response(null, {
+      status: 308,
+      headers: { location: target },
+    });
+  }
+  if (segments[0] === "docs" && segments.length === 1) {
+    if (!isGet) return methodNotAllowed("GET, OPTIONS");
+    return new Response(null, { status: 302, headers: { location: "/" } });
+  }
+  if (segments[0] !== "api") {
+    return errorResponse(404, "not_found", "Not found");
+  }
+  if (segments.length === 1) {
+    if (!isGet) return methodNotAllowed("GET, OPTIONS");
+    return jsonResponse(rootDocument(url));
+  }
+  segments = segments.slice(1);
+
+  if (segments.length === 1 && segments[0] === "v1") {
     if (!isGet) return methodNotAllowed("GET, OPTIONS");
     return jsonResponse(rootDocument(url));
   }
@@ -505,10 +544,11 @@ async function handle(request) {
 
   const isProperties =
     (segments[0] === "v1" && segments[1] === "properties") ||
-    (segments[0] === "api" && segments[1] === "v2" && segments[2] === "properties");
+    (segments[0] === "v2" && segments[1] === "properties");
   const isIdentity = segments[0] === "v1" && segments[1] === "identity";
   if (isProperties || isIdentity) {
-    const baseIndex = isProperties && segments[0] === "api" ? 3 : 2;
+    const body = request.method === "POST" ? await readBody(request) : null;
+    const baseIndex = 2;
     if (segments.length > baseIndex + 1) {
       return errorResponse(404, "not_found", "Not found");
     }

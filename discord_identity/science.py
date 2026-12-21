@@ -460,6 +460,7 @@ class ScienceSession:
         timeout: float = 15.0,
         retries: int = 2,
         events: Optional[Iterable[ScienceEvent]] = None,
+        backend: str = "auto",
     ) -> Any:
         """POST /science with the identity's headers and the auth token."""
         payload = self.payload(
@@ -474,6 +475,8 @@ class ScienceSession:
             data=compact_json(payload).encode("utf-8"),
             timeout=timeout,
             retries=retries,
+            identity=self.identity,
+            backend=backend,
         )
 
 

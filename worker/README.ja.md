@@ -4,7 +4,8 @@
 
 Discord のクライアント identity / `X-Super-Properties` / REST・Gateway ヘッダーを返す、**API キー不要・Discord token 不要**の公開 API です。`api.sockets.lol` や `cordapi.dolfi.es` のように、呼び出し側が token を持たなくても identity 情報を取得できます。
 
-公開 URL: `https://mee.bar`
+ドキュメントページ: `https://mee.bar/`  
+API ベース URL: `https://mee.bar/api`
 
 ## 重要な設計
 
@@ -20,31 +21,32 @@ Discord のクライアント identity / `X-Super-Properties` / REST・Gateway �
 
 | Method | Path | 内容 |
 |---|---|---|
-| `GET` | `/` | API 情報とエンドポイント一覧 |
-| `GET` | `/v1/health` | ヘルスチェック |
-| `GET` | `/v1/profiles` | profile 一覧。`?kind=web\|desktop\|mobile_app`、`?platform=windows`、`?family=chrome` で絞り込み |
-| `GET` | `/v1/profiles/:profile` | profile 詳細（alias 可） |
-| `GET` / `POST` | `/v1/properties/:profile` | `properties` / `encoded` / `headers` / `gateway_headers` など（`/api/v2/properties/:profile` も同じ） |
-| `GET` / `POST` | `/v1/identity/:profile` | identity 全体（REST headers、Gateway headers、IDENTIFY、QoS、time-spent など） |
-| `GET` / `POST` | `/v1/identity` | `?profile=` または body の `profile` で指定 |
-| `GET` / `POST` | `/v1/properties` | `?profile=` または body の `profile` で指定 |
+| `GET` | `/` | ランディング/ドキュメントページ |
+| `GET` | `/api` | API 情報とエンドポイント一覧 |
+| `GET` | `/api/v1/health` | ヘルスチェック |
+| `GET` | `/api/v1/profiles` | profile 一覧。`?kind=web\|desktop\|mobile_app`、`?platform=windows`、`?family=chrome` で絞り込み |
+| `GET` | `/api/v1/profiles/:profile` | profile 詳細（alias 可） |
+| `GET` / `POST` | `/api/v1/properties/:profile` | `properties` / `encoded` / `headers` / `gateway_headers` など（`/api/v2/properties/:profile` も同じ） |
+| `GET` / `POST` | `/api/v1/identity/:profile` | identity 全体（REST headers、Gateway headers、IDENTIFY、QoS、time-spent など） |
+| `GET` / `POST` | `/api/v1/identity` | `?profile=` または body の `profile` で指定 |
+| `GET` / `POST` | `/api/v1/properties` | `?profile=` または body の `profile` で指定 |
 
-`profile` は ID でも alias でも指定できます（例: `iphone` → `discord-ios`、`desktop-stable` → `discord-desktop-stable-windows`）。
+`profile` は ID でも alias でも指定できます（例: `iphone` → `discord-ios`、`desktop-stable` → `discord-desktop-stable-windows`）。旧 `/v1/*` パスは `308` で `/api/v1/*` にリダイレクトされます。
 
 ### 例
 
 ```bash
 # Chrome Windows の identity を取得
-curl -s https://mee.bar/v1/identity/chrome-windows | jq
+curl -s https://mee.bar/api/v1/identity/chrome-windows | jq
 
 # Desktop の properties（cordapi 風）
-curl -s https://mee.bar/v1/properties/discord-desktop-stable-windows | jq
+curl -s https://mee.bar/api/v1/properties/discord-desktop-stable-windows | jq
 
 # alias とフィルタ
-curl -s 'https://mee.bar/v1/profiles?kind=desktop&platform=windows' | jq
+curl -s 'https://mee.bar/api/v1/profiles?kind=desktop&platform=windows' | jq
 
 # セッション ID を固定して一貫した identity を再取得
-curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
+curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \
   -H 'content-type: application/json' \
   -d '{
     "locale": "ja",
@@ -58,7 +60,7 @@ curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
   }' | jq
 
 # 任意 UA から profile を導出（Chrome 142 の例）
-curl -s -X POST https://mee.bar/v1/identity \
+curl -s -X POST https://mee.bar/api/v1/identity \
   -H 'content-type: application/json' \
   -d '{
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
@@ -87,7 +89,7 @@ curl -s -X POST https://mee.bar/v1/identity \
 | `xsp_b64` | base64 エンコードされた XSP JSON |
 | `tls_impersonate` | 返す `tls_impersonate` の上書き |
 
-## レスポンス例（`/v1/identity/chrome-windows`）
+## レスポンス例（`/api/v1/identity/chrome-windows`）
 
 ```json
 {

@@ -115,6 +115,63 @@ def _retry_after_from_body(body: Any, headers: Mapping[str, str]) -> Optional[fl
     return None
 
 
+def _request_json_once(
+    url: str,
+    *,
+    method: str,
+    headers: Mapping[str, str],
+    data: Optional[bytes],
+    timeout: float,
+    identity: Optional[Identity],
+    backend: str,
+) -> tuple[int, Any, Mapping[str, Any]]:
+    use_tls = identity is not None and (backend or "").strip().lower() not in (
+        "urllib",
+        "none",
+        "off",
+    )
+    if use_tls:
+        from .transport import create_tls_session
+
+        session = create_tls_session(identity, backend=backend)
+        try:
+            response = session.request(
+                method, url, headers=headers, data=data, timeout=timeout
+            )
+            status = int(response.status_code)
+            raw = response.content
+            response_headers = response.headers
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
+    else:
+        req = urllib.request.Request(url, method=method, headers=headers, data=data)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                status = int(
+                    getattr(response, "status", 0)
+                    or getattr(response, "code", 0)
+                    or 200
+                )
+                raw = read_urllib_body(response)
+                response_headers = getattr(response, "headers", None) or {}
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            raw = b""
+            try:
+                raw = exc.read()
+            except Exception:
+                pass
+            response_headers = exc.headers
+    try:
+        body = json.loads(raw.decode("utf-8")) if raw else {}
+    except Exception:
+        body = None
+    return status, body, response_headers or {}
+
+
 def request_json(
     url: str,
     *,
@@ -125,6 +182,8 @@ def request_json(
     retries: int = 3,
     max_retry_wait: float = 60.0,
     sleep=time.sleep,
+    identity: Optional[Identity] = None,
+    backend: str = "auto",
 ) -> Any:
     """Fetch JSON with 429/5xx/retry_after handling (including cordapi warmup)."""
     last_error: Optional[Exception] = None
@@ -133,55 +192,50 @@ def request_json(
             "User-Agent": "discord-identity/1.0",
             **(dict(headers or {})),
         }
-        if request_headers.get("Accept-Encoding"):
-            request_headers["Accept-Encoding"] = URLLIB_ACCEPT_ENCODING
-        req = urllib.request.Request(
-            url,
-            method=method,
-            headers=request_headers,
-            data=data,
+        use_tls = identity is not None and (backend or "").strip().lower() not in (
+            "urllib",
+            "none",
+            "off",
         )
+        if not use_tls and request_headers.get("Accept-Encoding"):
+            request_headers["Accept-Encoding"] = URLLIB_ACCEPT_ENCODING
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                raw = read_urllib_body(response)
-                body = json.loads(raw.decode("utf-8")) if raw else {}
-                # cordapi returns {"message": "Resource not yet loaded; try again later", "retry_after": 3.0}
-                if (
-                    isinstance(body, Mapping)
-                    and body.get("retry_after") is not None
-                    and "properties" not in body
-                    and "message" in body
-                ):
-                    wait = min(float(body.get("retry_after") or 1), max_retry_wait)
-                    if attempt < retries:
-                        sleep(wait)
-                        continue
-                return body
-        except urllib.error.HTTPError as exc:
-            last_error = exc
-            raw = b""
-            try:
-                raw = exc.read()
-            except Exception:
-                pass
-            try:
-                body = json.loads(raw.decode("utf-8")) if raw else {}
-            except Exception:
-                body = None
-            wait = _retry_after_from_body(body, dict(exc.headers or {}))
-            retryable = exc.code in (400, 408, 425, 429) or exc.code >= 500
-            if retryable and attempt < retries:
-                if wait is None:
-                    wait = min(0.5 * (2**attempt), max_retry_wait)
-                sleep(min(wait, max_retry_wait))
-                continue
-            raise
+            status, body, response_headers = _request_json_once(
+                url,
+                method=method,
+                headers=request_headers,
+                data=data,
+                timeout=timeout,
+                identity=identity,
+                backend=backend,
+            )
         except Exception as exc:
             last_error = exc
             if attempt < retries:
                 sleep(min(0.5 * (2**attempt), max_retry_wait))
                 continue
             raise
+        if 200 <= status < 300:
+            # cordapi returns {"message": "Resource not yet loaded; try again later", "retry_after": 3.0}
+            if (
+                isinstance(body, Mapping)
+                and body.get("retry_after") is not None
+                and "properties" not in body
+                and "message" in body
+            ):
+                wait = min(float(body.get("retry_after") or 1), max_retry_wait)
+                if attempt < retries:
+                    sleep(wait)
+                    continue
+            return body
+        wait = _retry_after_from_body(body, dict(response_headers))
+        retryable = status in (400, 408, 425, 429) or status >= 500
+        if retryable and attempt < retries:
+            if wait is None:
+                wait = min(0.5 * (2**attempt), max_retry_wait)
+            sleep(min(wait, max_retry_wait))
+            continue
+        raise RuntimeError(f"HTTP {status} for {url}: {body}")
     if last_error is not None:
         raise last_error
     raise RuntimeError(f"request failed: {url}")
@@ -334,6 +388,7 @@ def fetch_discord_environment(
     timeout: float = 15.0,
     retries: int = 2,
     use_sockets_fallback: bool = True,
+    backend: str = "auto",
 ) -> DiscordEnvironment:
     """Read Discord's /app GLOBAL_ENV using the identity's own headers."""
     headers = (
@@ -344,17 +399,45 @@ def fetch_discord_environment(
     headers = {
         **headers,
         "Accept": "text/html,application/xhtml+xml",
-        "Accept-Encoding": URLLIB_ACCEPT_ENCODING,
     }
-    try:
-        req = urllib.request.Request(DISCORD_APP_URL, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            html = read_urllib_body(response).decode("utf-8", errors="replace")
+    html: Optional[str] = None
+    use_tls = identity is not None and (backend or "").strip().lower() not in (
+        "urllib",
+        "none",
+        "off",
+    )
+    if use_tls:
+        try:
+            from .transport import create_tls_session
+
+            session = create_tls_session(identity, backend=backend)
+            try:
+                response = session.request(
+                    "GET", DISCORD_APP_URL, headers=headers, timeout=timeout
+                )
+                if 200 <= response.status_code < 300:
+                    html = response.content.decode("utf-8", errors="replace")
+            finally:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+        except Exception:
+            html = None
+    if html is None:
+        try:
+            fallback_headers = dict(headers)
+            if fallback_headers.get("Accept-Encoding"):
+                fallback_headers["Accept-Encoding"] = URLLIB_ACCEPT_ENCODING
+            req = urllib.request.Request(DISCORD_APP_URL, headers=fallback_headers)
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                html = read_urllib_body(response).decode("utf-8", errors="replace")
+        except Exception:
+            html = None
+    if html:
         env = parse_global_env(html)
         if env:
             return environment_from_env(env, source="discord.com/app")
-    except Exception:
-        pass
     if use_sockets_fallback:
         try:
             scraped = fetch_sockets_scraped(timeout=timeout, retries=retries)
@@ -372,6 +455,7 @@ def fetch_apex_experiments(
     surface: int = 2,
     timeout: float = 15.0,
     retries: int = 2,
+    backend: str = "auto",
 ) -> dict[str, Any]:
     """Fetch /apex/experiments?surface=2 and persist the installation ID."""
     headers = identity.unauthenticated_headers(include_cookies=True, json_body=False)
@@ -380,6 +464,8 @@ def fetch_apex_experiments(
         headers=headers,
         timeout=timeout,
         retries=retries,
+        identity=identity,
+        backend=backend,
     )
     if isinstance(data, dict):
         identity.apply_apex_experiments(data)

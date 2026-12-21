@@ -23,6 +23,7 @@ from .catalog import (
 from .identity import Identity
 from .models import Profile
 from .properties import chromium_client_hints
+from .transport import create_tls_session, normalize_tls_backend
 from .providers import (
     fetch_apex_experiments,
     fetch_cordapi_properties,
@@ -490,6 +491,7 @@ def fetch_identity_seed(
     apex: bool = True,
     timeout: float = 15.0,
     use_curl: bool = True,
+    backend: str = "auto",
 ) -> Identity:
     """Fetch login cookies and /experiments fingerprint/installation for identity.
 
@@ -499,9 +501,11 @@ def fetch_identity_seed(
     session = None
     if use_curl:
         try:
-            from curl_cffi import requests as curl_requests
-
-            session = curl_requests.Session(impersonate=identity.profile.tls_impersonate)
+            session = create_tls_session(identity, backend=backend)
+        except RuntimeError:
+            if normalize_tls_backend(backend) != "auto":
+                raise
+            session = None
         except Exception:
             session = None
 
@@ -542,7 +546,7 @@ def fetch_identity_seed(
                 )
                 if apex:
                     try:
-                        fetch_apex_experiments(identity, timeout=timeout)
+                        fetch_apex_experiments(identity, timeout=timeout, backend=backend)
                     except Exception:
                         pass
             return identity
@@ -581,7 +585,7 @@ def fetch_identity_seed(
             )
             if apex:
                 try:
-                    fetch_apex_experiments(identity, timeout=timeout)
+                    fetch_apex_experiments(identity, timeout=timeout, backend="urllib")
                 except Exception:
                     pass
         return identity

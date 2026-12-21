@@ -10,7 +10,20 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-tls = ["curl_cffi>=0.17"]
+tls = ["curl_cffi>=0.17", "impit>=0.15.4"]
+impit = ["impit>=0.15.4"]
+primp = ["primp>=2.0.2"]
+rnet = ["rnet>=2.4.2"]
+wreq = ["wreq>=0.13.1"]
+tls_client = ["tls-client>=2.0.0"]
+tls-all = [
+    "curl_cffi>=0.17",
+    "impit>=0.15.4",
+    "primp>=2.0.2",
+    "rnet>=2.4.2",
+    "wreq>=0.13.1",
+    "tls-client>=2.0.0",
+]
 
 [project.scripts]
 discord-identity = "discord_identity.cli:main"

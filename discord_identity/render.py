@@ -211,6 +211,7 @@ def bootstrap_identity(
     render_metrics: bool = True,
     timeout: float = 15.0,
     use_curl: bool = True,
+    tls_backend: str = "auto",
     locale: Optional[str] = None,
     timezone: Optional[str] = None,
     app_state: Optional[str] = None,
@@ -242,7 +243,7 @@ def bootstrap_identity(
     env = DiscordEnvironment()
     if fetch_env:
         try:
-            env = fetch_discord_environment(identity, timeout=timeout)
+            env = fetch_discord_environment(identity, timeout=timeout, backend=tls_backend)
         except Exception:
             env = DiscordEnvironment()
         if env.build_number or env.release_channel:
@@ -257,13 +258,14 @@ def bootstrap_identity(
                 apex=False,
                 timeout=timeout,
                 use_curl=use_curl,
+                backend=tls_backend,
             )
         except Exception:
             pass
     apex_data: dict[str, Any] = {}
     if apex:
         try:
-            apex_data = fetch_apex_experiments(identity, timeout=timeout)
+            apex_data = fetch_apex_experiments(identity, timeout=timeout, backend=tls_backend)
         except Exception:
             apex_data = {}
     if identity.installation_id:

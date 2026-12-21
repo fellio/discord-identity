@@ -57,7 +57,19 @@ from .science import (
     ScienceSession,
     startup_science_payload,
 )
-from .transport import create_curl_session
+from .transport import (
+    TLS_BACKENDS,
+    TLSBackendTarget,
+    TLSResponse,
+    TLSSession,
+    create_curl_session,
+    create_http_session,
+    create_tls_session,
+    list_tls_backends,
+    resolve_tls_backend,
+    tls_backend_available,
+    tls_target_for_backend,
+)
 
 __all__ = [
     "ALIASES",
@@ -76,11 +88,17 @@ __all__ = [
     "ScienceEvent",
     "ScienceSession",
     "SessionSeed",
+    "TLS_BACKENDS",
+    "TLSBackendTarget",
+    "TLSResponse",
+    "TLSSession",
     "bootstrap_identity",
     "chromium_brand_versions",
     "chromium_client_hints",
     "create_curl_session",
     "create_handoff_token",
+    "create_http_session",
+    "create_tls_session",
     "detect_all",
     "detect_browser_version",
     "detect_desktop_version",
@@ -104,9 +122,13 @@ __all__ = [
     "get_profile",
     "handoff_identity",
     "list_profiles",
+    "list_tls_backends",
     "parse_global_env",
     "refresh_profile",
     "request_json",
+    "resolve_tls_backend",
     "sec_ch_ua",
     "startup_science_payload",
+    "tls_backend_available",
+    "tls_target_for_backend",
 ]

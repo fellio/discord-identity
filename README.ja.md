@@ -27,8 +27,11 @@ Python 3.10 以上が必要です。リポジトリのルートで実行して�
 ```bash
 python3 -m pip install -e .
 
-# 任意: TLS 指紋再現と HTTP/2 用の curl_cffi
+# 任意: TLS 指紋再現と HTTP/2 用の curl_cffi + impit
 python3 -m pip install -e '.[tls]'
+
+# 任意: 対応する TLS 偽装バックエンドをすべてインストール
+python3 -m pip install -e '.[tls-all]'
 ```
 
 ## クイックスタート
@@ -68,7 +71,7 @@ python3 -m discord_identity detect
 python3 -m unittest discover -s tests -v
 ```
 
-必要環境: ライブラリ/CLI は Python 3.10 以上。`curl_cffi>=0.17` は任意ですが、TLS/HTTP2 の偽装、`create_curl_session()`、`fetch_identity_seed()` の推奨パスで必要です。
+必要環境: ライブラリ/CLI は Python 3.10 以上。TLS 偽装は任意です。`.[tls]` で `curl_cffi>=0.17` と `impit>=0.15.4` が入り、`create_tls_session(identity, backend="auto")` は対応する profile では `impit` を優先し、非対応の場合は `curl_cffi` にフォールバックします。その他のバックエンドは `.[primp]`、`.[rnet]`、`.[wreq]`、`.[tls_client]`、またはすべてまとめて `.[tls-all]` でインストールできます。
 
 ## 機能
 
@@ -267,14 +270,16 @@ HTTP レスポンスは gzip/deflate/zstd をデコードします。urllib 経�
 
 ### 8. Cloudflare Workers API（`worker/`）
 
-`api.sockets.lol` / `cordapi.dolfi.es` のように使える、**API キー不要・Discord token 不要**の公開 API を `worker/` に実装しました。公開 URL は `https://mee.bar` です。
+`api.sockets.lol` / `cordapi.dolfi.es` のように使える、**API キー不要・Discord token 不要**の公開 API を `worker/` に実装しました。ドキュメント/ランディングページは `https://mee.bar/`、API ベース URL は `https://mee.bar/api` です。
 
 - エンドポイント:
-  - `GET /` / `GET /v1/health`
-  - `GET /v1/profiles`（`?kind=web|desktop|mobile_app`、`?platform=windows`、`?family=chrome`）
-  - `GET /v1/profiles/:profile`
-  - `GET|POST /v1/properties/:profile`（`/api/v2/properties/:profile` も同じ）
-  - `GET|POST /v1/identity/:profile`（`/v1/identity` + `?profile=` / body `profile` も可）
+  - `GET /` — ランディング/ドキュメントページ
+  - `GET /api` — API 情報とエンドポイント一覧
+  - `GET /api/v1/health`
+  - `GET /api/v1/profiles`（`?kind=web|desktop|mobile_app`、`?platform=windows`、`?family=chrome`）
+  - `GET /api/v1/profiles/:profile`
+  - `GET|POST /api/v1/properties/:profile`（`/api/v2/properties/:profile` も同じ）
+  - `GET|POST /api/v1/identity/:profile`（`/api/v1/identity` + `?profile=` / body `profile` も可）
 - `properties` / `encoded` / `headers` / `gateway`（URL、upgrade headers、token を除いた IDENTIFY、OP40/OP41）を返します。
 - **任意 UA / XSP 対応**: `user_agent` を渡すと UA から profile を導出し、バージョン・client hints・TLS target を再計算します。`xsp` / `super_properties` / `xsp_b64` で XSP の任意フィールドを上書きできます（`properties` / `encoded` / headers / IDENTIFY に反映）。Brave / Vivaldi / Chromium など UA だけでは判別できないものは `profile` を明示します。
 - **token / Cookie は扱いません**: `Authorization` / `Cookie` はレスポンスに含めず、query/body の `token`、`authorization`、`cookie(s)`、`access_token`、`handoff_token` などは `400` で拒否します。handoff API は公開 Worker には置いていません。
@@ -282,6 +287,32 @@ HTTP レスポンスは gzip/deflate/zstd をデコードします。urllib 経�
 - profile カタログは Python 版の 60 profile を `src/profiles.js` に export しています。カタログ変更後は `cd worker && npm run export` で再生成します。
 - 検証: `cd worker && npm test` で **87 tests**（全60 profile の Python パリティ + 全60 profile の UA round-trip + API/UA/XSP テスト）。
 - 詳細・レスポンス例・制限は `worker/README.ja.md`、検証の詳細レポートは [REPORT.ja.md](REPORT.ja.md) を参照してください。
+
+## TLS 偽装バックエンド
+
+`create_tls_session(identity, backend="auto")` は、profile に合った TLS/HTTP2 フィンガープリントの requests 風セッションを返します。`auto` は対応する profile で `impit` を優先し、次に `curl_cffi`、`wreq`、`primp`、`rnet`、`tls_client` の順にフォールバックします。
+
+| バックエンド | extra | 備考 |
+|---|---|---|
+| `curl_cffi` | `.[tls]` | デフォルトのフォールバック。Chrome / Firefox / Safari / Android / iOS / Desktop を最も広くカバー。 |
+| `impit` | `.[tls]` / `.[impit]` | Apify の Rust 製偽装クライアント。対応する Chrome / Firefox デスクトップと iOS Web profile で `auto` が優先。HTTP/3 対応。 |
+| `primp` | `.[primp]` | Rust 製。Chrome / Edge / Firefox / Safari / Opera profile と OS 上書きに対応。 |
+| `rnet` | `.[rnet]` | Rust 製。Chrome / Edge / Firefox / Safari / Opera / OkHttp profile（やや古いバージョン群）。 |
+| `wreq` | `.[wreq]` | Rust 製。高忠実度の Chrome / Edge / Firefox / Safari / Opera / OkHttp profile。 |
+| `tls_client` | `.[tls_client]` | Go uTLS ベース。Chrome / Brave / Firefox / Safari / Opera / OkHttp identifier。 |
+
+```python
+from discord_identity import create_tls_session, resolve_tls_backend
+
+backend = resolve_tls_backend(identity, "auto")
+session = create_tls_session(identity, backend="auto")
+# 特定のエンジンを強制する場合:
+session = create_tls_session(identity, backend="impit")
+```
+
+CLI では `session`、`handoff`、`seed`、`bootstrap`、`science` で `--tls-backend {auto,curl_cffi,impit,primp,rnet,wreq,tls_client}` を指定できます。handoff、identity seeding、`/apex/experiments`、`/science` 送信、`/app` bootstrap は選択したバックエンドを使い、`auto` の場合のみ利用不可時に urllib へフォールバックします。
+
+> **どんな偽装クライアントも検知ゼロを保証できません。** TLS/JA3/JA4 は検知材料の一部にすぎません。UA、client hints、`X-Super-Properties`、Cookie、Gateway IDENTIFY、IP、リクエスト挙動を一貫させ、profile と異なるバックエンド target や identity を混在させないでください。
 
 ## Python API
 
@@ -292,7 +323,7 @@ from discord_identity import (
     bootstrap_identity,
     ScienceSession,
     RenderMetrics,
-    create_curl_session,
+    create_tls_session,
 )
 
 identity = Identity(
@@ -309,8 +340,8 @@ gateway_headers = identity.gateway_connect_headers()
 gateway_url = identity.gateway_url()
 identify = identity.gateway_identify(token)
 
-# TLS 偽装セッション（curl_cffi）
-session = create_curl_session(identity)
+# TLS 偽装セッション（auto: impit が利用可能なら impit、なければ curl_cffi）
+session = create_tls_session(identity)
 
 # ライブ bootstrap
 result = bootstrap_identity("chrome-windows")
@@ -378,7 +409,7 @@ print(result.user, bool(result.cookies))
    - UA、XSP フィールド順、client_state、capabilities は 2.0.101991 バイナリから検証済み
    - 実行時の host version や installation 固有値は上書きが必要な場合がある
 6. **TLS/HTTP2 も重要。**
-   - `create_curl_session(identity)` と `identity.profile.tls_impersonate` を使う
+   - `create_tls_session(identity, backend="auto")`（または特定のバックエンド）と `identity.profile.tls_impersonate` を使う
    - ヘッダーが完璧でも標準 Python TLS + Chrome/Brave UA は検出される可能性がある
 7. **Heartbeat ローテーション。**
    - 30分ごとに `identity.rotate_heartbeat_if_needed()` を呼ぶ、またはヘッダーを再生成する
@@ -453,10 +484,12 @@ print(result.user, bool(result.cookies))
 
 単体テストと公開 bootstrap 検証では Discord のユーザートークンを使用していません。以下の handoff E2E 検証は、使い捨ての検証用トークンのみを使用しています。
 
-- `python3 -m unittest discover -s tests -v`: **39 tests passed**
+- `python3 -m unittest discover -s tests -v`: **54 tests passed**
 - `cd worker && npm test`: **87 tests passed**（全60 profile の Python パリティ + UA round-trip + API/UA/XSP テスト）
 - 9トークン Chrome 142 マトリクス（全トークン同一 UA）: 9件中8件が生存、生存8アカウントすべてで same-profile / 5ホップ連鎖 handoff 成功、source Gateway READY 8/8。Edge / Android ターゲットの Gateway `op9` と `/auth/handoff/exchange` の `429`（`retry_after` 約3595.758秒）は [REPORT.ja.md](REPORT.ja.md) に記載。
-- `https://mee.bar` の任意 UA / XSP 実 API 検証: **981 チェック、失敗 0**（60 profile 明示、27 派生、10 カスタム UA、XSP 上書き、token/Cookie 拒否）。
+- レート制限解除後の追検証（同じ Chrome 142 トークン）: T1〜T9 すべて REST 200、Edge / Android への新規直接 handoff は両方とも Gateway READY、Edge / Android の target / source は +20秒/+60秒とも REST 200、handoff token 再利用は `400 TOKEN_INVALID` ではなく `429`（`retry_after` 1.451秒、その後 3596.615秒）。
+- `https://mee.bar/api` の任意 UA / XSP 実 API 検証: **981 チェック、失敗 0**（60 profile 明示、27 派生、10 カスタム UA、XSP 上書き、token/Cookie 拒否）。
+- TLS バックエンド検証: `curl_cffi`、`impit`、`primp`、`rnet`、`wreq`、`tls_client` すべてが HTTP/2 リクエストに成功。Chrome 142 は全バックエンドで JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd` に一致。`impit` での `bootstrap_identity()` も成功。
 - `cordapi.dolfi.es` GET/POST: build 698700、完全な properties を取得
 - `api.sockets.lol/discord/build`、`/discord/scraped`、`/browsers`: 成功
 - Web bootstrap:
@@ -531,12 +564,13 @@ discord_identity/
 ├── render.py        /app asset measurement and bootstrap
 ├── science.py       Discord startup/render /science events
 ├── detect.py        local browser/desktop detection
-├── transport.py     curl_cffi TLS session helper
+├── transport.py     TLS 偽装バックエンド（curl_cffi/impit/primp/rnet/wreq/tls_client）
 ├── handoff.py       REST-only /auth/handoff create/exchange, error handling, cookie capture
 └── cli.py           CLI
 tests/
 ├── test_identity.py
 ├── test_research.py
+├── test_transport.py
 └── test_handoff.py
 worker/
 ├── src/index.js     public token-free API routes / validation / CORS
@@ -702,8 +736,8 @@ Phoenix Development 2.0.101991 の `DiscordDevelopment.exe` の静的解析:
   - `ScienceSession` の base properties、起動イベント、`app_ui_viewed`、`ready_payload_received`、`dm_list_viewed`、`connection_resumed`、`reset`、`payload`、`submit`。
   - Phoenix は `libdiscore_loaded` をスキップ。compression algorithm は identity の gateway URL から zstd-stream / zlib-stream を選択。
 - `detect.py`: macOS plist / Linux コマンドによるローカルブラウザ・Discord Desktop バージョン検出。
-- `transport.py`: profile の `tls_impersonate` と任意 proxy を使う curl_cffi Session/AsyncSession。
-- `handoff.py`: REST-only `/auth/handoff` create と `/auth/handoff/exchange`、`HandoffError`、Set-Cookie の `Identity.cookies` へのマージ、token の repr 伏せ字、429/5xx `retry_after` リトライ、curl_cffi/urllib フォールバック。
+- `transport.py`: `create_tls_session()` / `create_http_session()` で `curl_cffi`、`impit`、`primp`、`rnet`、`wreq`、`tls_client` を選択。profile からバックエンド target へのマッピング、自動選択、Cookie 捕捉、`create_curl_session()` 互換を提供。
+- `handoff.py`: REST-only `/auth/handoff` create と `/auth/handoff/exchange`、`HandoffError`、Set-Cookie の `Identity.cookies` へのマージ、token の repr 伏せ字、429/5xx `retry_after` リトライ、選択した TLS バックエンド、urllib フォールバック。
 - `cli.py`: list/show/headers/seed/detect/session/bootstrap/science/handoff。トークンと analytics token はデフォルトで伏せ字。handoff は `--confirm-live` 必須。
 
 ### E. 実装中に見つかったバグと修正
@@ -721,11 +755,11 @@ Phoenix Development 2.0.101991 の `DiscordDevelopment.exe` の静的解析:
 - `/experiments` に `X-Context-Properties` がなかった → `base64({"location":"Login"})` を追加。
 - QoS heartbeat デフォルトが古い `discord.py-self` 由来の 27 だった → 現行 Web JS の 32 に更新。
 - Render アセットのサンプリングが `/app` の後方にある CSS を拾わず JS だけになっていた → CSS 枠を確保する選択に修正。
-- テスト数は初期13件から provider/render/science/Phoenix/QoS/READY/CLI ケース追加で23/24/25、handoff・profile override ケース追加で39件に増加。
+- テスト数は初期13件から provider/render/science/Phoenix/QoS/READY/CLI ケース追加で23/24/25、handoff・profile override ケース追加で39件、TLS バックエンドのマッピング/選択/セッション正規化ケース追加で54件に増加。
 
 ### F. 検証履歴
 
-- 単体/モックテスト: 39件成功（identity catalog、headers/cookies/fingerprint、Gateway IDENTIFY、heartbeat rotation、experiments、refresh fallback、cordapi warm-up retry、sockets merge、Safari sockets fallback、GLOBAL_ENV parse、READY metadata、Phoenix verified identity、QoS ver32、render metrics sample、science startup sequence、bootstrap mock、CLI redaction、handoff create/exchange/flow・エラー・Cookie・CLI redaction、profile override の hints/TLS 再計算）。
+- 単体/モックテスト: 54件成功（identity catalog、headers/cookies/fingerprint、Gateway IDENTIFY、heartbeat rotation、experiments、refresh fallback、cordapi warm-up retry、sockets merge、Safari sockets fallback、GLOBAL_ENV parse、READY metadata、Phoenix verified identity、QoS ver32、render metrics sample、science startup sequence、bootstrap mock、CLI redaction、handoff create/exchange/flow・エラー・Cookie・CLI redaction、profile override の hints/TLS 再計算、TLS バックエンドのマッピング/選択/セッション正規化）。
 - 公開ライブ E2E（トークンなし）: cordapi GET/POST、sockets `/discord/build` `/discord/scraped` `/browsers`、`/app` GLOBAL_ENV、ログイン Cookie、`/experiments`、`/apex/experiments`、render metrics（120アセット、compressed 5,015,045 / uncompressed 18,472,419 bytes）、Web/Phoenix/Electron Development profile 生成、Gateway HELLO op10（heartbeat 41250）を IDENTIFY なしで確認。
 - Handoff 未認証プローブ（トークンなし）: exchange の `TOKEN_INVALID` / `BASE_TYPE_REQUIRED` / `CONTENT_TYPE_INVALID`、create の `401`/`0`、応答 Cookie、exchange の `Authorization` 無視を確認。
 - Handoff 認証付き E2E（2026-12-21、検証用 Chrome 142 token。保存/出力なし）: same-profile Chrome 142 handoff、Chrome 142 → Desktop handoff、Desktop Gateway READY（op10 heartbeat 41250）、+20秒/+40秒の Desktop/source REST 200、`/auth/sessions` の新規 Discord Client セッションを確認。さらに Chrome 142 → Desktop → Firefox → Edge → iPhone → Android の連鎖 handoff が全ホップ成功し、6 token すべて +20秒後も REST 200、Firefox / Edge / Discord iOS / Discord Android セッションを確認。

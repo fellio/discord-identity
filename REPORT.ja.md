@@ -2,7 +2,7 @@
 
 - 作成日: 2026-12-21
 - 対象: `discord-identity`（Python ライブラリ + Cloudflare Workers API）
-- 公開 API: `https://mee.bar`
+- 公開 API: `https://mee.bar/api`
 - 検証に使ったトークン: この検証のために明示的に提供された使い捨て検証用トークンのみ
 - 注意: 本レポートにトークン、Cookie、ユーザー ID、セッション ID は記載していません。検証プロセスでもトークンの保存・ログ出力は行っていません。
 
@@ -28,9 +28,10 @@
    - T2〜T9 の 8 アカウントすべてで same-profile handoff および 5 ホップ連鎖 handoff が成功。
    - 各アカウントの最終 6 トークン（source + Desktop / Firefox / Edge / iPhone / Android）すべてが REST 200。
    - T2〜T9 の source token は REST 200 かつ Gateway READY 8/8。
-   - T2 の連鎖先 Gateway は Desktop / Firefox / iPhone が READY、Edge / Android は `op9`（INVALID_SESSION）で要再検証。
+   - T2 の連鎖先 Gateway は Desktop / Firefox / iPhone が READY、Edge / Android は `op9`（INVALID_SESSION）。レート制限解除後の追検証では、Edge / Android とも新規の直接 handoff で READY に成功し、以前の `op9` は再現しませんでした。
    - handoff exchange の連続実行で `429` / `retry_after: 3595.758` 秒のレート制限に到達。
-5. 公開 API `https://mee.bar` は **API キー不要・Discord token 不要**で、60 profile と任意 UA / 任意 XSP 上書きに対応しています。
+   - レート制限解除後の追検証: T1〜T9 はすべて REST 200、Edge / Android への新規直接 handoff は両方とも Gateway READY、Edge / Android の target / source は +20秒/+60秒とも REST 200、handoff token 再利用は `400 TOKEN_INVALID` ではなく `429`（`retry_after` 1.451秒、その後 3596.615秒）でした。
+5. 公開 API `https://mee.bar/api` は **API キー不要・Discord token 不要**で、60 profile と任意 UA / 任意 XSP 上書きに対応しています。
    - 全 60 profile の Python パリティテスト成功
    - 全 60 profile の UA パース / round-trip テスト成功
    - API の token / Cookie 拒否、CORS、UA 導出、XSP 上書きをテスト済み
@@ -81,11 +82,12 @@ handoff token は single-use で、作成元と同一 IP からのみ exchange �
   - exchange 応答の `Set-Cookie` を target `Identity.cookies` にマージ
   - token / handoff token の repr / CLI 出力伏せ字
   - 429 / 5xx の `retry_after` リトライ
-  - curl_cffi がなければ urllib にフォールバック
+  - `auto` で利用可能な TLS バックエンドがない場合は urllib にフォールバック
+- `transport.py` が `create_tls_session()` / `create_http_session()` で `curl_cffi`、`impit`、`primp`、`rnet`、`wreq`、`tls_client` を提供。`auto` は対応する profile で `impit` を優先し、`curl_cffi` にフォールバックする。handoff、identity seeding、`/apex/experiments`、`/science` 送信、`/app` bootstrap、CLI `--tls-backend` に統合済み。
 - `get_profile()` の上書きで web / desktop / mobile の UA・バージョンを変更した場合、client hints / `tls_impersonate` / `client_version` などを再計算する（以前は profile の旧値が残る潜在バグがあった）
 - CLI: `handoff create|exchange|flow`（ライブ実行は `--confirm-live` 必須）
 
-### 3.2 公開 API（`worker/`、`https://mee.bar`）
+### 3.2 公開 API（`worker/`、`https://mee.bar/api`）
 
 - API キー不要、Discord token 不要
 - 返すもの:
@@ -96,13 +98,14 @@ handoff token は single-use で、作成元と同一 IP からのみ exchange �
   - `profile`: 実効 profile の説明
   - `metadata`: token-free / override 状態
 - 主なエンドポイント:
-  - `GET /`
-  - `GET /v1/health`
-  - `GET /v1/profiles`
-  - `GET /v1/profiles/:profile`
-  - `GET|POST /v1/properties/:profile`（`/api/v2/properties/:profile` も同じ）
-  - `GET|POST /v1/identity/:profile`
-  - `GET|POST /v1/identity`（`?profile=` / body `profile`）
+  - `GET /` — ランディング/ドキュメントページ
+  - `GET /api` — API 情報とエンドポイント一覧
+  - `GET /api/v1/health`
+  - `GET /api/v1/profiles`
+  - `GET /api/v1/profiles/:profile`
+  - `GET|POST /api/v1/properties/:profile`（`/api/v2/properties/:profile` も同じ）
+  - `GET|POST /api/v1/identity/:profile`
+  - `GET|POST /api/v1/identity`（`?profile=` / body `profile`）
 - 任意 UA / XSP 対応:
   - `user_agent` を渡すと UA から profile を導出し、バージョン、client hints、`tls_impersonate` を再計算
   - 対応 UA: Chrome / Edge / Opera / Samsung Internet / Firefox / Safari / Chrome iOS / Firefox iOS / Discord Desktop（Electron）/ Phoenix / Discord Android / iOS アプリ
@@ -122,7 +125,7 @@ handoff token は single-use で、作成元と同一 IP からのみ exchange �
 
 | 対象 | コマンド | 結果 |
 |---|---|---|
-| Python | `python3 -m compileall -q .` + `python3 -m unittest discover -s tests -v` | **39 tests passed** |
+| Python | `python3 -m compileall -q .` + `python3 -m unittest discover -s tests -v` | **54 tests passed** |
 | Worker | `cd worker && npm test` | **87 tests passed** |
 
 Worker の 87 テストの内訳:
@@ -217,7 +220,7 @@ Discord の認証不要エンドポイントに対して、トークンなしで
 | T9 | `200` | 〃 |
 
 - T2〜T9 は 8 つの異なるアカウントでした（ユーザー ID は非表示）。
-- source 確認には `https://mee.bar/v1/identity` が `user_agent`（Chrome 142）から生成した headers を使用しました。
+- source 確認には `https://mee.bar/api/v1/identity` が `user_agent`（Chrome 142）から生成した headers を使用しました。
 
 #### 4.5.2 8アカウントの連鎖 handoff
 
@@ -252,13 +255,13 @@ T2〜T9 の各アカウントで、`Chrome 142 → Desktop → Firefox → Edge 
 | iPhone | 成功 | READY 受信 |
 | Android | 失敗 | `op9`（INVALID_SESSION, `d: false`） |
 
-- Edge / Android は Gateway テスト直前の REST `/users/@me` が `200` でしたが、Gateway は `op9` を返しました。原因は未確定であり、レート制限解除後の再検証が必要です。
+- Edge / Android は Gateway テスト直前の REST `/users/@me` が `200` でしたが、Gateway は `op9` を返しました。レート制限解除後の追検証では、`edge-windows` / `discord-android` への新規直接 handoff が両方とも Gateway READY に成功し、以前の `op9` は再現しませんでした。原因は未確定です。
 
 #### 4.5.4 エラー系
 
 - **誤った key**: `400` / code `50035` / `Invalid Form Body`。
 - **誤 key の後に正しい key で exchange**: 成功（target REST 200）。誤 key は handoff token を消費しませんでした。
-- **handoff token 再利用**: 1 回目の exchange は成功し、target REST は 200。2 回目の exchange はレート制限（`429`）に当たり、`400 TOKEN_INVALID` を確認できませんでした。
+- **handoff token 再利用**: 1 回目の exchange は成功し、target REST は 200。2 回目の exchange は `429` / `retry_after: 1.451` 秒を返し、待機後の再試行では `429` / `retry_after: 3596.615` 秒を返しました。`400 TOKEN_INVALID` は確認できず、再利用はレート制限を引き起こしました。
 - **エラー検証後の source token**: `200`。
 
 #### 4.5.5 レート制限
@@ -273,16 +276,28 @@ T2〜T9 の各アカウントで、`Chrome 142 → Desktop → Firefox → Edge 
 - T2〜T9 の source token は Gateway READY 8/8 でした。
 - 連鎖先トークンの +20 秒 / +60 秒安定性は、レート制限到達と検証スクリプトのセッション終了により全アカウントでは未取得です。単一トークン検証では Desktop / source の +40 秒、連鎖 6 トークンの +20 秒を確認済みです。
 
+#### 4.5.7 レート制限解除後の追検証
+
+レート制限解除後、同じ Chrome 142 Windows UA のトークンで再検証しました。トークンはメモリ内でのみ読み込み、出力・保存していません。
+
+- **未認証 exchange**: 不正な handoff token は `400` / code `50035` / `TOKEN_INVALID` を返し、通常リクエストに対するレート制限が解除されていることを確認。
+- **source token**: T1〜T9 すべてが `/users/@me` `200`（T1 は前回 `401` でした）。
+- **Edge target**（`edge-windows`）: 新規 `Chrome 142 → Edge` handoff の create/exchange 成功、target REST `200`、Gateway READY（HELLO op10 → IDENTIFY → READY、user / analytics_token / session_id あり）。
+- **Android target**（`discord-android`）: 新規 `Chrome 142 → Android` handoff の create/exchange 成功、target REST `200`、Gateway READY。READY は圧縮バイナリフレームで、zstd で正常にデコードできました。
+- **安定性**: Edge / Android の target token と source token は +20 秒 / +60 秒とも REST `200`。
+- **再利用挙動**: 1 回目 exchange 成功。即時の 2 回目 exchange は `429` / `retry_after: 1.451` 秒、待機後の再試行は `429` / `retry_after: 3596.615` 秒。`400 TOKEN_INVALID` は確認できませんでした。
+- **検証後の source 状態**: T1〜T9 すべて `/users/@me` `200`。
+
 ### 4.6 公開 API の実トークン検証
 
-`https://mee.bar` の API が生成した Chrome 142 headers を実トークンに適用して確認しました。
+`https://mee.bar/api` の API が生成した Chrome 142 headers を実トークンに適用して確認しました。
 
 | 確認 | 結果 |
 |---|---|
-| `POST /v1/identity` に `user_agent`（Chrome 142） | `200`、profile `chrome-windows`、`browser_version=142.0.0.0`、`tls_impersonate=chrome142`、`Sec-CH-UA` 142、`profile_source=user_agent` |
+| `POST /api/v1/identity` に `user_agent`（Chrome 142） | `200`、profile `chrome-windows`、`browser_version=142.0.0.0`、`tls_impersonate=chrome142`、`Sec-CH-UA` 142、`profile_source=user_agent` |
 | レスポンスに `Authorization` / `Cookie` | 含まれない |
 | `gateway.identify.d.token` | 含まれない |
-| `POST /v1/identity/chrome-windows` に `xsp` 上書き | `200`、`properties` / `encoded` / IDENTIFY に反映、`xsp_overridden=true` |
+| `POST /api/v1/identity/chrome-windows` に `xsp` 上書き | `200`、`properties` / `encoded` / IDENTIFY に反映、`xsp_overridden=true` |
 | API 生成 headers + 実トークンで `/users/@me` | `200` |
 | API 生成 headers + 実トークンで `/auth/handoff` create | `200` |
 | Desktop identity で exchange | 成功 |
@@ -291,7 +306,7 @@ T2〜T9 の各アカウントで、`Chrome 142 → Desktop → Firefox → Edge 
 
 ### 4.7 公開 API の token / Cookie 拒否
 
-`https://mee.bar` で確認:
+`https://mee.bar/api` で確認:
 
 - `?token=...` / `?authorization=...` / `?cookies=...` / `?access_token=...` → `400` / `tokens_not_accepted`
 - POST body の `handoff_token` など → `400` / `tokens_not_accepted`
@@ -301,7 +316,7 @@ T2〜T9 の各アカウントで、`Chrome 142 → Desktop → Firefox → Edge 
 
 ### 4.8 運用上の観測（Cloudflare エッジ）
 
-検証中に、`https://mee.bar` への **Python urllib の既定 User-Agent**（`Python-urllib/3.14`）リクエストが Cloudflare エッジで `403`（`error code: 1010`）になることを確認しました。
+検証中に、`https://mee.bar/api` への **Python urllib の既定 User-Agent**（`Python-urllib/3.14`）リクエストが Cloudflare エッジで `403`（`error code: 1010`）になることを確認しました。
 
 - `curl`、Python `requests`、カスタム User-Agent は `200`
 - `curl_cffi` の一部 TLS impersonation で接続リセットが観測された回あり（再試行では成功）
@@ -309,7 +324,7 @@ T2〜T9 の各アカウントで、`Chrome 142 → Desktop → Firefox → Edge 
 
 ### 4.9 任意 UA / XSP の実 API 検証
 
-`https://mee.bar` に対して、任意 UA / XSP 対応の実 API 検証を **981 チェック**実行し、**失敗 0** でした。
+`https://mee.bar/api` に対して、任意 UA / XSP 対応の実 API 検証を **981 チェック**実行し、**失敗 0** でした。
 
 | 項目 | 結果 |
 |---|---|
@@ -362,11 +377,11 @@ T2〜T9 の各アカウントで、`Chrome 142 → Desktop → Firefox → Edge 
 
 ## 6. 制限と未検証事項
 
-1. **検証アカウント数**: 9 トークン（うち 8 アカウント生存、T1 は既に 401）。すべて Chrome 142 Windows UA 取得。
-2. **時間範囲**: 単一トークンで最長 +40 秒（Desktop）。9 トークン検証では連鎖直後の REST と、その後の source token REST / Gateway を確認。連鎖先トークンの +20 秒 / +60 秒は全アカウントでは未取得。
-3. **Gateway**: T2〜T9 の source token は 8/8 READY。連鎖先は T2 のみ検証し、Desktop / Firefox / iPhone が READY、Edge / Android は `op9`（INVALID_SESSION）。Edge / Android の原因は未確定。
+1. **検証アカウント数**: 9 トークン（すべて Chrome 142 Windows UA 取得）。T1 は前回 `401`、追検証では `200` で、追検証時点では T1〜T9 すべて生存。
+2. **時間範囲**: 単一トークンで最長 +40 秒（Desktop）。9 トークン検証では連鎖直後の REST と、その後の source token REST / Gateway を確認。追検証では Edge / Android の target / source の +20 秒 / +60 秒を確認したが、全 48 トークンのマトリクスは未取得。
+3. **Gateway**: T2〜T9 の source token は 8/8 READY。連鎖先は T2 のみ検証し、Desktop / Firefox / iPhone が READY、Edge / Android は `op9`（INVALID_SESSION）。追検証の新規直接 handoff では Edge / Android とも READY に成功し、以前の `op9` は再現せず、原因は未確定。
 4. **他クライアント**: 実トークンは Chrome 142 のみ。他ブラウザ / バージョン / Desktop channel / Phoenix の実トークン検証は未実施。
-5. **エラー系**: 誤 key は 400、正しい key で後から exchange 可能。handoff token 再利用の 400 はレート制限で未確認。IP 不一致、期限切れも未検証。
+5. **エラー系**: 誤 key は 400、正しい key で後から exchange 可能。handoff token 再利用は `400 TOKEN_INVALID` ではなく `429`（`retry_after` 1.451秒、その後 3596.615秒）でした。IP 不一致、期限切れも未検証。
 6. **レート制限**: `/auth/handoff/exchange` で `429` / `retry_after: 3595.758` 秒を観測。大規模検証は時間を空けて分割が必要。
 7. **API の UA パーサー**: カタログ形式が対象。未知 UA は `profile` 付きの文字列上書きのみ。Brave / Vivaldi / Chromium は profile 明示が必要。
 8. **Python の UA 対応**: `get_profile()` の上書きで hints / TLS は再計算されるが、profile を UA から自動導出する機能は Worker API のみ。
@@ -378,19 +393,20 @@ T2〜T9 の各アカウントで、`Chrome 142 → Desktop → Firefox → Edge 
 
 ### 7.1 優先度高
 
-1. **Edge / Android の Gateway `op9` の原因特定**
-   - レート制限解除後、新しい handoff token で Edge / Android の Gateway READY を個別に再検証する。
-   - 候補: TLS impersonation target（Edge = chrome154、Android = chrome131_android）、client hints、`release_channel: googleRelease`、IDENTIFY `compress`、UA と TLS の組み合わせ。
-2. **handoff token 再利用の 400 確認**
-   - レート制限解除後、exchange を 2 回呼び、`400 / TOKEN_INVALID` を確認する。
-3. **連鎖先トークンの +20 秒 / +60 秒安定性**
-   - 8 アカウントすべてで source + 5 ターゲットの計 48 トークンを時間経過後に再確認する。
+1. **以前の Edge / Android Gateway `op9` の原因解明**
+   - 追検証の新規直接 handoff では Edge / Android とも Gateway READY に成功し、以前の `op9` は再現しませんでした。
+   - 原因は未確定。再発時は raw frame を取得して調査する。
+2. **handoff token 再利用の仕様確認**
+   - 追検証の再利用は `400 / TOKEN_INVALID` ではなく `429`（`retry_after` 1.451秒、その後 3596.615秒）でした。
+   - タイミングや長時間レート制限解除後に `400 TOKEN_INVALID` になるかを確認する。
+3. **連鎖マトリクス全体の +20 秒 / +60 秒安定性**
+   - 追検証で Edge / Android の target / source は確認済み。8 アカウントすべての source + 5 ターゲット計 48 トークンは未取得。
 
 ### 7.2 優先度中
 
 4. **他 UA / バージョンでの検証**
    - Chrome 142 以外の Chrome、Edge、Firefox、Safari、Desktop channel、Phoenix、Android / iOS 実トークン。
-   - `mee.bar` の `user_agent` / `xsp` モードで生成した headers が実トークンで使えるか。
+   - `mee.bar/api` の `user_agent` / `xsp` モードで生成した headers が実トークンで使えるか。
 5. **エラー系**
    - IP 不一致（proxy）、期限切れ handoff token、key 形式不正、Content-Type 不正。
 6. **Gateway の他ホップ**
@@ -404,25 +420,25 @@ T2〜T9 の各アカウントで、`Chrome 142 → Desktop → Firefox → Edge 
 
 ```bash
 # プロファイル一覧
-curl -s https://mee.bar/v1/profiles | jq
+curl -s https://mee.bar/api/v1/profiles | jq
 
 # Chrome Windows の identity
-curl -s https://mee.bar/v1/identity/chrome-windows | jq
+curl -s https://mee.bar/api/v1/identity/chrome-windows | jq
 
 # 任意 UA から profile を導出（Chrome 142）
-curl -s -X POST https://mee.bar/v1/identity \
+curl -s -X POST https://mee.bar/api/v1/identity \
   -H 'content-type: application/json' \
   -d '{
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
   }' | jq
 
 # XSP 上書き
-curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
+curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \
   -H 'content-type: application/json' \
   -d '{"xsp": {"custom_field": "value"}}' | jq
 
 # セッション ID を固定して一貫 identity を再取得
-curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
+curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \
   -H 'content-type: application/json' \
   -d '{
     "locale": "ja",
@@ -495,3 +511,6 @@ curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
 - 2026-12-21: 初版。未認証 API 契約、Chrome 142 実トークン handoff、連鎖 handoff、API 任意 UA / XSP 対応、テスト結果を記載。
 - 2026-12-21: 9 トークン追加検証を追記。T1 は 401、T2〜T9 の 8 アカウントで same-profile / 5 ホップ連鎖 handoff 成功、source Gateway READY 8/8、T2 連鎖先 Gateway の Edge / Android op9、誤 key とレート制限（retry_after 3595.758 秒）を記載。
 - 2026-12-21: 任意 UA / XSP の実 API 検証（981 チェック、失敗 0）と潜在バグ修正（Python `get_profile` 上書き、Worker XSP 同期・validation・QoS/gatewayUrl ガード）、テスト数（Python 39 / Worker 87）を追記。
+- 2026-12-21: レート制限解除後の追検証を追記。T1〜T9 REST 200、Edge / Android の新規直接 handoff が両方 Gateway READY、Edge / Android の +20秒/+60秒安定性成功、handoff token 再利用は 400 `TOKEN_INVALID` ではなく 429（`retry_after` 1.451秒、その後 3596.615秒）。
+- 2026-12-21: 複数 TLS 偽装バックエンドを追加。対応 profile では `auto` が `impit` を優先し、`curl_cffi`、`primp`、`rnet`、`wreq`、`tls_client` を選択可能に。handoff、seeding、apex、science submit、bootstrap、CLI に統合。全 6 バックエンドが HTTP/2 に成功し、Chrome 142 は同一 JA4 に一致。Python テストは 54 件。
+- 2026-12-21: 公開 API を `/api` 配下に移動し、`/` に docs 風ランディングページを追加。旧 `/v1/*` は `308` で `/api/v1/*` にリダイレクト。

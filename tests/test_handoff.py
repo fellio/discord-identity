@@ -39,6 +39,10 @@ class FakeSession:
     def __init__(self, responses: list[Any]) -> None:
         self.responses = list(responses)
         self.calls: list[dict[str, Any]] = []
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
 
     def request(
         self,
@@ -66,6 +70,24 @@ class FakeSession:
 
 
 class HandoffTests(unittest.TestCase):
+    def test_create_handoff_uses_selected_tls_backend(self):
+        identity = Identity(get_profile("chrome-windows"))
+        session = FakeSession(
+            [FakeResponse(200, {"handoff_token": "HANDOFF_SECRET"})]
+        )
+        with patch(
+            "discord_identity.handoff.create_tls_session", return_value=session
+        ) as factory:
+            token = create_handoff_token(
+                identity,
+                "AUTH_SECRET",
+                backend="impit",
+                sleep=lambda _: None,
+            )
+        factory.assert_called_once_with(identity, backend="impit")
+        self.assertEqual(token.handoff_token, "HANDOFF_SECRET")
+        self.assertTrue(session.closed)
+
     def test_create_handoff_uses_source_identity_and_authorization(self):
         identity = Identity(
             get_profile("chrome-windows"),

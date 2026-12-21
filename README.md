@@ -27,8 +27,11 @@ Requires Python 3.10 or newer. Run from the repository root:
 ```bash
 python3 -m pip install -e .
 
-# Optional: curl_cffi for TLS impersonation and HTTP/2
+# Optional: curl_cffi + impit for TLS impersonation and HTTP/2
 python3 -m pip install -e '.[tls]'
+
+# Optional: install every supported TLS impersonation backend
+python3 -m pip install -e '.[tls-all]'
 ```
 
 ## Quick start
@@ -68,7 +71,7 @@ python3 -m discord_identity detect
 python3 -m unittest discover -s tests -v
 ```
 
-Requirements: Python 3.10+ for the library and CLI. `curl_cffi>=0.17` is optional but strongly recommended for TLS/HTTP2 impersonation and for `create_curl_session()` / `fetch_identity_seed()`.
+Requirements: Python 3.10+ for the library and CLI. TLS impersonation is optional. `.[tls]` installs `curl_cffi>=0.17` and `impit>=0.15.4`; `create_tls_session(identity, backend="auto")` prefers `impit` where it supports the profile and falls back to `curl_cffi`. Other optional backends are available as `.[primp]`, `.[rnet]`, `.[wreq]`, `.[tls_client]`, or all at once with `.[tls-all]`.
 
 ## Features
 
@@ -267,14 +270,16 @@ Official packages were downloaded and inspected statically (no login, no token):
 
 ### 8. Cloudflare Workers API (`worker/`)
 
-A public, **API-key-free and Discord-token-free** identity/properties API is implemented in `worker/`, intended to be used like `api.sockets.lol` / `cordapi.dolfi.es`. The public URL is `https://mee.bar`.
+A public, **API-key-free and Discord-token-free** identity/properties API is implemented in `worker/`, intended to be used like `api.sockets.lol` / `cordapi.dolfi.es`. The docs/landing page is `https://mee.bar/` and the API base is `https://mee.bar/api`.
 
 - Endpoints:
-  - `GET /` / `GET /v1/health`
-  - `GET /v1/profiles` (`?kind=web|desktop|mobile_app`, `?platform=windows`, `?family=chrome`)
-  - `GET /v1/profiles/:profile`
-  - `GET|POST /v1/properties/:profile` (also `/api/v2/properties/:profile`)
-  - `GET|POST /v1/identity/:profile` (also `/v1/identity` with `?profile=` or body `profile`)
+  - `GET /` — landing/docs page
+  - `GET /api` — API information and endpoint list
+  - `GET /api/v1/health`
+  - `GET /api/v1/profiles` (`?kind=web|desktop|mobile_app`, `?platform=windows`, `?family=chrome`)
+  - `GET /api/v1/profiles/:profile`
+  - `GET|POST /api/v1/properties/:profile` (also `/api/v2/properties/:profile`)
+  - `GET|POST /api/v1/identity/:profile` (also `/api/v1/identity` with `?profile=` or body `profile`)
 - Returns `properties`, `encoded`, `headers`, and `gateway` (URL, upgrade headers, IDENTIFY without token, OP40/OP41).
 - **Custom UA / XSP:** pass `user_agent` to derive a matching profile and recompute version, client hints, and TLS target. `xsp` / `super_properties` / `xsp_b64` override arbitrary X-Super-Properties fields (reflected in `properties`, `encoded`, headers, and IDENTIFY). Use an explicit `profile` for Brave / Vivaldi / Chromium or other UA-ambiguous cases.
 - **Never handles tokens or cookies:** no `Authorization`/`Cookie` in responses; query/body fields `token`, `authorization`, `cookie(s)`, `access_token`, `handoff_token`, etc. are rejected with `400`. Handoff endpoints are intentionally not exposed on the public Worker.
@@ -282,6 +287,32 @@ A public, **API-key-free and Discord-token-free** identity/properties API is imp
 - Profile catalog: the 60 Python profiles are exported to `src/profiles.js`; after catalog changes run `cd worker && npm run export`.
 - Verification: `cd worker && npm test` runs **87 tests** (all 60 profiles Python parity + all 60 UA round-trips + API/UA/XSP tests).
 - See `worker/README.md` for examples and limitations, and [REPORT.md](REPORT.md) for the detailed verification report.
+
+## TLS impersonation backends
+
+`create_tls_session(identity, backend="auto")` selects a requests-like session whose TLS/HTTP2 fingerprint matches the profile. `auto` prefers `impit` when it supports the profile, then `curl_cffi`, `wreq`, `primp`, `rnet`, and `tls_client`.
+
+| Backend | Extra | Notes |
+|---|---|---|
+| `curl_cffi` | `.[tls]` | Default fallback with the broadest catalog coverage (Chrome, Firefox, Safari, Android, iOS, Desktop). |
+| `impit` | `.[tls]` / `.[impit]` | Apify's Rust impersonation client. Preferred by `auto` for supported Chrome/Firefox desktop and iOS web profiles; supports HTTP/3. |
+| `primp` | `.[primp]` | Rust client with Chrome/Edge/Firefox/Safari/Opera profiles plus OS overrides. |
+| `rnet` | `.[rnet]` | Rust client with Chrome/Edge/Firefox/Safari/Opera/OkHttp profiles (older version set). |
+| `wreq` | `.[wreq]` | Rust client with high-fidelity Chrome/Edge/Firefox/Safari/Opera/OkHttp profiles. |
+| `tls_client` | `.[tls_client]` | Go uTLS client with Chrome/Brave/Firefox/Safari/Opera/OkHttp identifiers. |
+
+```python
+from discord_identity import create_tls_session, resolve_tls_backend
+
+backend = resolve_tls_backend(identity, "auto")
+session = create_tls_session(identity, backend="auto")
+# Or force one engine:
+session = create_tls_session(identity, backend="impit")
+```
+
+The CLI accepts `--tls-backend {auto,curl_cffi,impit,primp,rnet,wreq,tls_client}` on `session`, `handoff`, `seed`, `bootstrap`, and `science`. Handoff, identity seeding, `/apex/experiments`, `/science` submission, and `/app` bootstrap use the selected backend when available and fall back to urllib only for `auto`.
+
+> **No impersonation client can guarantee zero detection.** TLS/JA3/JA4 is only one signal. Keep UA, client hints, `X-Super-Properties`, cookies, Gateway IDENTIFY, IP, and request behavior coherent; avoid mixing a profile with a different backend target or identity.
 
 ## Python API
 
@@ -292,7 +323,7 @@ from discord_identity import (
     bootstrap_identity,
     ScienceSession,
     RenderMetrics,
-    create_curl_session,
+    create_tls_session,
 )
 
 identity = Identity(
@@ -309,8 +340,8 @@ gateway_headers = identity.gateway_connect_headers()
 gateway_url = identity.gateway_url()
 identify = identity.gateway_identify(token)
 
-# TLS-impersonating session (curl_cffi)
-session = create_curl_session(identity)
+# TLS-impersonating session (auto: impit if available, otherwise curl_cffi)
+session = create_tls_session(identity)
 
 # Live bootstrap
 result = bootstrap_identity("chrome-windows")
@@ -378,7 +409,7 @@ print(result.user, bool(result.cookies))
    - UA, XSP field order, client_state, capabilities are verified from the 2.0.101991 binary.
    - Runtime host version and installation values may need overrides.
 6. **TLS/HTTP2 matters.**
-   - Use `create_curl_session(identity)` and `identity.profile.tls_impersonate`.
+   - Use `create_tls_session(identity, backend="auto")` (or a specific backend) and `identity.profile.tls_impersonate`.
    - Standard Python TLS under a Chrome/Brave UA can be flagged even with perfect headers.
 7. **Heartbeat rotation.**
    - Call `identity.rotate_heartbeat_if_needed()` or refresh headers after 30 minutes.
@@ -449,10 +480,12 @@ print(result.user, bool(result.cookies))
 
 Unit tests and public bootstrap checks use no Discord user token. The handoff E2E checks below used disposable verification tokens only.
 
-- `python3 -m unittest discover -s tests -v`: **39 tests passed**
+- `python3 -m unittest discover -s tests -v`: **54 tests passed**
 - `cd worker && npm test`: **87 tests passed** (all 60 profiles Python parity + UA round-trip + API/UA/XSP tests)
 - 9-token Chrome 142 matrix (all same UA): 8/9 source tokens alive; all 8 live accounts completed same-profile / 5-hop handoff chains; source Gateway READY 8/8. Edge/Android target Gateway `op9` and `/auth/handoff/exchange` `429` (`retry_after` ~3595.758s) are documented in [REPORT.md](REPORT.md).
-- Live arbitrary UA/XSP API verification on `https://mee.bar`: **981 checks, 0 failures** (60 explicit profiles, 27 derived profiles, 10 custom UAs, XSP overrides, token/cookie rejection).
+- Follow-up after the rate limit reset (same Chrome 142 tokens): T1–T9 all REST 200; fresh direct Edge and Android handoffs both reached Gateway READY; Edge/Android targets and sources returned REST 200 at +20s/+60s; handoff token reuse returned `429` (`retry_after` 1.451s, then 3596.615s), not `400 TOKEN_INVALID`.
+- Live arbitrary UA/XSP API verification on `https://mee.bar/api`: **981 checks, 0 failures** (60 explicit profiles, 27 derived profiles, 10 custom UAs, XSP overrides, token/cookie rejection).
+- TLS backend verification: `curl_cffi`, `impit`, `primp`, `rnet`, `wreq`, and `tls_client` all completed HTTP/2 requests; Chrome 142 matched JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd` across the backends; `bootstrap_identity()` with `impit` succeeded.
 - `cordapi.dolfi.es` GET/POST: build 698700, full properties returned
 - `api.sockets.lol/discord/build`, `/discord/scraped`, `/browsers`: success
 - Web bootstrap:
@@ -527,12 +560,13 @@ discord_identity/
 ├── render.py        /app asset measurement and bootstrap
 ├── science.py       Discord startup/render /science events
 ├── detect.py        local browser/desktop detection
-├── transport.py     curl_cffi TLS session helper
+├── transport.py     TLS impersonation backends (curl_cffi/impit/primp/rnet/wreq/tls_client)
 ├── handoff.py       REST-only /auth/handoff create/exchange, error handling, cookie capture
 └── cli.py           CLI
 tests/
 ├── test_identity.py
 ├── test_research.py
+├── test_transport.py
 └── test_handoff.py
 worker/
 ├── src/index.js     public token-free API routes / validation / CORS
@@ -698,8 +732,8 @@ Static analysis of the Phoenix Development 2.0.101991 `DiscordDevelopment.exe`:
   - `ScienceSession` base properties, startup events, app_ui_viewed, ready_payload_received, dm_list_viewed, connection_resumed, reset, payload, submit.
   - Phoenix skips `libdiscore_loaded`; compression algorithm picks zstd-stream vs zlib-stream from identity gateway URL.
 - `detect.py`: local macOS plist / Linux command version detection for browsers and Discord desktop channels.
-- `transport.py`: optional curl_cffi Session/AsyncSession with profile `tls_impersonate` and optional proxy.
-- `handoff.py`: REST-only `/auth/handoff` create and `/auth/handoff/exchange`, `HandoffError`, Set-Cookie merging into `Identity.cookies`, token redaction in repr, 429/5xx `retry_after` retries, and curl_cffi/urllib fallback.
+- `transport.py`: `create_tls_session()` / `create_http_session()` with `curl_cffi`, `impit`, `primp`, `rnet`, `wreq`, and `tls_client`; profile-to-backend target mapping, auto selection, cookie capture, and `create_curl_session()` compatibility.
+- `handoff.py`: REST-only `/auth/handoff` create and `/auth/handoff/exchange`, `HandoffError`, Set-Cookie merging into `Identity.cookies`, token redaction in repr, 429/5xx `retry_after` retries, selected TLS backend, and urllib fallback.
 - `cli.py`: list/show/headers/seed/detect/session/bootstrap/science/handoff; token and analytics-token redaction by default; handoff requires `--confirm-live`.
 
 ### E. Bugs found during implementation and fixes
@@ -717,11 +751,11 @@ Static analysis of the Phoenix Development 2.0.101991 `DiscordDevelopment.exe`:
 - `/experiments` lacked `X-Context-Properties` → added `base64({"location":"Login"})`.
 - QoS heartbeat default was 27 from older `discord.py-self`; current web JS uses 32 → default updated to 32.
 - Render asset sampling initially selected only JS because CSS links appear later in `/app`; selection now reserves a CSS subset.
-- Test count evolved from 13 initial tests to 23/24/25, then 26, and finally 39 tests as provider, render, science, Phoenix, QoS, READY, CLI, handoff, and profile-override cases were added.
+- Test count evolved from 13 initial tests to 23/24/25, then 26, 39, and finally 54 tests as provider, render, science, Phoenix, QoS, READY, CLI, handoff, profile-override, and TLS backend mapping/selection/session cases were added.
 
 ### F. Verification history
 
-- Unit/mock tests: 39 passing (identity catalog, headers/cookies/fingerprint, Gateway IDENTIFY, heartbeat rotation, experiments, refresh fallbacks, cordapi warm-up retry, sockets merge, Safari sockets fallback, GLOBAL_ENV parse, READY metadata, Phoenix verified identity, QoS ver32, render metrics sample, science startup sequence, bootstrap mock, CLI redaction, handoff create/exchange/flow, errors, cookies, CLI redaction, profile override hints/TLS recomputation).
+- Unit/mock tests: 54 passing (identity catalog, headers/cookies/fingerprint, Gateway IDENTIFY, heartbeat rotation, experiments, refresh fallbacks, cordapi warm-up retry, sockets merge, Safari sockets fallback, GLOBAL_ENV parse, READY metadata, Phoenix verified identity, QoS ver32, render metrics sample, science startup sequence, bootstrap mock, CLI redaction, handoff create/exchange/flow, errors, cookies, CLI redaction, profile override hints/TLS recomputation, TLS backend mapping/selection/session normalization).
 - Public live E2E (no token): cordapi GET/POST, sockets `/discord/build` `/discord/scraped` `/browsers`, `/app` GLOBAL_ENV, login cookies, `/experiments`, `/apex/experiments`, render metrics (120 assets; compressed 5,015,045 / uncompressed 18,472,419 bytes), Web/Phoenix/Electron Development profile generation, Gateway HELLO op10 (heartbeat 41250) without IDENTIFY.
 - Handoff unauthenticated probes (no token): exchange `TOKEN_INVALID` / `BASE_TYPE_REQUIRED` / `CONTENT_TYPE_INVALID`, create `401`/`0`, response cookies, and exchange ignoring `Authorization` were verified.
 - Handoff authenticated E2E (2026-12-21, verification Chrome 142 token; not stored/logged): same-profile Chrome 142 handoff, Chrome 142 → Desktop handoff, Desktop Gateway READY (op10 heartbeat 41250), Desktop/source REST 200 at +20s/+40s, and a new Discord Client session in `/auth/sessions` were verified. A chained run also verified `Chrome 142 → Desktop → Firefox → Edge → iPhone → Android` with all six tokens REST 200 at +20s and Firefox/Edge/Discord iOS/Discord Android sessions.

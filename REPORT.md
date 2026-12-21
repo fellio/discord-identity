@@ -2,7 +2,7 @@
 
 - Date: 2026-12-21
 - Scope: `discord-identity` (Python library + Cloudflare Workers API)
-- Public API: `https://mee.bar`
+- Public API: `https://mee.bar/api`
 - Tokens used: only disposable verification tokens explicitly supplied for this verification
 - Note: This report contains no tokens, cookies, user IDs, or session IDs. The verification process did not store or log tokens.
 
@@ -28,9 +28,10 @@
    - All eight accounts completed same-profile and 5-hop chained handoff.
    - All final six tokens per account (source + Desktop / Firefox / Edge / iPhone / Android) returned REST 200.
    - T2–T9 source tokens returned REST 200 and Gateway READY 8/8.
-   - T2 target Gateway: Desktop / Firefox / iPhone reached READY; Edge / Android returned `op9` (INVALID_SESSION) and need retesting.
+   - T2 target Gateway: Desktop / Firefox / iPhone reached READY; Edge / Android returned `op9` (INVALID_SESSION). In the follow-up after the rate limit reset, both Edge and Android reached READY with fresh direct handoffs; the earlier `op9` was not reproduced.
    - Continuous exchange requests hit `429` with `retry_after: 3595.758` seconds.
-5. The public API `https://mee.bar` is **API-key-free and Discord-token-free**, supports 60 profiles, and supports arbitrary UA / XSP overrides.
+   - Follow-up after the rate limit reset: T1–T9 were all REST 200; fresh direct handoffs to Edge and Android both reached Gateway READY; +20s/+60s REST stability passed for Edge/Android targets and sources; handoff token reuse returned `429` (`retry_after` 1.451s, then 3596.615s), not `400 TOKEN_INVALID`.
+5. The public API `https://mee.bar/api` is **API-key-free and Discord-token-free**, supports 60 profiles, and supports arbitrary UA / XSP overrides.
    - Python parity tests passed for all 60 profiles.
    - UA parse / round-trip tests passed for all 60 profiles.
    - Token / cookie rejection, CORS, UA derivation, and XSP overrides are tested.
@@ -81,11 +82,12 @@ Handoff tokens are single-use and can only be exchanged from the same IP that cr
   - Merge exchange response `Set-Cookie` into target `Identity.cookies`.
   - Redact tokens / handoff tokens in repr and CLI output.
   - Retry 429 / 5xx using `retry_after`.
-  - Fall back to urllib when curl_cffi is unavailable.
+  - Fall back to urllib when no TLS backend is available under `auto`.
+- `transport.py` provides `create_tls_session()` / `create_http_session()` with `curl_cffi`, `impit`, `primp`, `rnet`, `wreq`, and `tls_client`; `auto` prefers `impit` where supported and falls back to `curl_cffi`. Integrated into handoff, identity seeding, `/apex/experiments`, `/science` submit, `/app` bootstrap, and CLI `--tls-backend`.
 - `get_profile()` overrides for web / desktop / mobile UA and version now recompute client hints, `tls_impersonate`, `client_version`, etc. (previously stale profile values remained — a latent bug).
 - CLI: `handoff create|exchange|flow` (live execution requires `--confirm-live`).
 
-### 3.2 Public API (`worker/`, `https://mee.bar`)
+### 3.2 Public API (`worker/`, `https://mee.bar/api`)
 
 - No API key, no Discord token.
 - Response fields:
@@ -96,13 +98,14 @@ Handoff tokens are single-use and can only be exchanged from the same IP that cr
   - `profile`: effective profile description
   - `metadata`: token-free / override state
 - Main endpoints:
-  - `GET /`
-  - `GET /v1/health`
-  - `GET /v1/profiles`
-  - `GET /v1/profiles/:profile`
-  - `GET|POST /v1/properties/:profile` (also `/api/v2/properties/:profile`)
-  - `GET|POST /v1/identity/:profile`
-  - `GET|POST /v1/identity` (`?profile=` / body `profile`)
+  - `GET /` — landing/docs page
+  - `GET /api` — API information and endpoint list
+  - `GET /api/v1/health`
+  - `GET /api/v1/profiles`
+  - `GET /api/v1/profiles/:profile`
+  - `GET|POST /api/v1/properties/:profile` (also `/api/v2/properties/:profile`)
+  - `GET|POST /api/v1/identity/:profile`
+  - `GET|POST /api/v1/identity` (`?profile=` / body `profile`)
 - Arbitrary UA / XSP support:
   - Passing `user_agent` derives a profile from the UA and recomputes version, client hints, and `tls_impersonate`.
   - Supported UAs: Chrome / Edge / Opera / Samsung Internet / Firefox / Safari / Chrome iOS / Firefox iOS / Discord Desktop (Electron) / Phoenix / Discord Android / iOS apps.
@@ -122,7 +125,7 @@ Handoff tokens are single-use and can only be exchanged from the same IP that cr
 
 | Target | Command | Result |
 |---|---|---|
-| Python | `python3 -m compileall -q .` + `python3 -m unittest discover -s tests -v` | **39 tests passed** |
+| Python | `python3 -m compileall -q .` + `python3 -m unittest discover -s tests -v` | **54 tests passed** |
 | Worker | `cd worker && npm test` | **87 tests passed** |
 
 Breakdown of the 87 Worker tests:
@@ -217,7 +220,7 @@ Nine additional tokens (T1–T9, all obtained with the same Chrome 142 Windows U
 | T9 | `200` | Same |
 
 - T2–T9 were eight distinct accounts (user IDs not disclosed).
-- Source checks used headers generated by `https://mee.bar/v1/identity` from the Chrome 142 `user_agent`.
+- Source checks used headers generated by `https://mee.bar/api/v1/identity` from the Chrome 142 `user_agent`.
 
 #### 4.5.2 Chained Handoff Across Eight Accounts
 
@@ -252,13 +255,13 @@ For each of T2–T9, ran `Chrome 142 → Desktop → Firefox → Edge → iPhone
 | iPhone | Success | READY received |
 | Android | Failed | `op9` (INVALID_SESSION, `d: false`) |
 
-- Edge / Android returned REST `200` immediately before the Gateway test but Gateway returned `op9`. The cause is unresolved; retesting after the rate limit resets is required.
+- Edge / Android returned REST `200` immediately before the Gateway test but Gateway returned `op9`. In the follow-up after the rate limit reset, fresh direct handoffs to `edge-windows` and `discord-android` both reached Gateway READY; the earlier `op9` was not reproduced. The cause of the earlier failure remains unidentified.
 
 #### 4.5.4 Error Cases
 
 - **Wrong key**: `400` / code `50035` / `Invalid Form Body`.
 - **Correct key after wrong key**: Exchange succeeded (target REST 200). A wrong key does not consume the handoff token.
-- **Handoff token reuse**: First exchange succeeded and target REST was 200. The second exchange hit rate limiting (`429`), so `400 TOKEN_INVALID` could not be confirmed.
+- **Handoff token reuse**: First exchange succeeded and target REST was 200. The second exchange returned `429` with `retry_after: 1.451` seconds; after waiting and retrying, it returned `429` with `retry_after: 3596.615` seconds. `400 TOKEN_INVALID` was not observed; reuse triggered rate limiting.
 - **Source token after error tests**: `200`.
 
 #### 4.5.5 Rate Limit
@@ -273,16 +276,28 @@ For each of T2–T9, ran `Chrome 142 → Desktop → Firefox → Edge → iPhone
 - T2–T9 source tokens reached Gateway READY 8/8.
 - Full +20s / +60s stability for all chained target tokens was not collected due to the rate limit and the verification script's session lifetime. The single-token test confirmed Desktop / source at +40s and all six chain tokens at +20s.
 
+#### 4.5.7 Follow-up Verification After Rate Limit Reset
+
+The verification was rerun after the rate limit reset using the same Chrome 142 Windows UA tokens. Tokens were read only in memory and were not printed or stored.
+
+- **Unauthenticated exchange**: invalid handoff token returned `400` / code `50035` / `TOKEN_INVALID`, confirming the endpoint was no longer rate-limited for normal requests.
+- **Source tokens**: T1–T9 all returned `/users/@me` `200` (T1 had returned `401` during the earlier run).
+- **Edge target** (`edge-windows`): fresh `Chrome 142 → Edge` handoff create/exchange succeeded; target REST `200`; Gateway READY (HELLO op10 → IDENTIFY → READY with user / analytics_token / session_id).
+- **Android target** (`discord-android`): fresh `Chrome 142 → Android` handoff create/exchange succeeded; target REST `200`; Gateway READY. The READY frame was a compressed binary frame and was decoded successfully with zstd.
+- **Stability**: Edge and Android target tokens and their source tokens returned REST `200` at +20s and +60s.
+- **Reuse behavior**: first exchange succeeded; immediate second exchange returned `429` with `retry_after: 1.451` seconds; retrying after waiting returned `429` with `retry_after: 3596.615` seconds. `400 TOKEN_INVALID` was not observed for reuse.
+- **Post-test source state**: T1–T9 all returned `/users/@me` `200`.
+
 ### 4.6 Public API Real-Token Verification
 
-Applied Chrome 142 headers generated by `https://mee.bar` to a real token.
+Applied Chrome 142 headers generated by `https://mee.bar/api` to a real token.
 
 | Check | Result |
 |---|---|
-| `POST /v1/identity` with Chrome 142 `user_agent` | `200`, profile `chrome-windows`, `browser_version=142.0.0.0`, `tls_impersonate=chrome142`, `Sec-CH-UA` 142, `profile_source=user_agent` |
+| `POST /api/v1/identity` with Chrome 142 `user_agent` | `200`, profile `chrome-windows`, `browser_version=142.0.0.0`, `tls_impersonate=chrome142`, `Sec-CH-UA` 142, `profile_source=user_agent` |
 | Response `Authorization` / `Cookie` | Not included |
 | `gateway.identify.d.token` | Not included |
-| `POST /v1/identity/chrome-windows` with `xsp` override | `200`, reflected in `properties` / `encoded` / IDENTIFY, `xsp_overridden=true` |
+| `POST /api/v1/identity/chrome-windows` with `xsp` override | `200`, reflected in `properties` / `encoded` / IDENTIFY, `xsp_overridden=true` |
 | API headers + real token `/users/@me` | `200` |
 | API headers + real token `/auth/handoff` create | `200` |
 | Exchange with Desktop identity | Success |
@@ -291,7 +306,7 @@ Applied Chrome 142 headers generated by `https://mee.bar` to a real token.
 
 ### 4.7 Public API Token / Cookie Rejection
 
-Verified on `https://mee.bar`:
+Verified on `https://mee.bar/api`:
 
 - `?token=...` / `?authorization=...` / `?cookies=...` / `?access_token=...` → `400` / `tokens_not_accepted`
 - POST body `handoff_token`, etc. → `400` / `tokens_not_accepted`
@@ -301,7 +316,7 @@ Verified on `https://mee.bar`:
 
 ### 4.8 Operational Observation (Cloudflare Edge)
 
-During verification, requests to `https://mee.bar` using the **default Python urllib User-Agent** (`Python-urllib/3.14`) returned `403` (`error code: 1010`) from Cloudflare edge.
+During verification, requests to `https://mee.bar/api` using the **default Python urllib User-Agent** (`Python-urllib/3.14`) returned `403` (`error code: 1010`) from Cloudflare edge.
 
 - `curl`, Python `requests`, and custom User-Agents returned `200`.
 - Some `curl_cffi` TLS impersonation targets saw connection resets (retries succeeded).
@@ -309,7 +324,7 @@ During verification, requests to `https://mee.bar` using the **default Python ur
 
 ### 4.9 Live Arbitrary UA / XSP API Verification
 
-Ran **981 live API checks** against `https://mee.bar` for arbitrary UA / XSP support, with **0 failures**.
+Ran **981 live API checks** against `https://mee.bar/api` for arbitrary UA / XSP support, with **0 failures**.
 
 | Check | Result |
 |---|---|
@@ -362,11 +377,11 @@ The appearance of Firefox / Edge / Discord iOS / Discord Android sessions in `/a
 
 ## 6. Limitations and Unverified Items
 
-1. **Account count**: 9 tokens (8 live accounts; T1 was already 401), all obtained with Chrome 142 Windows UA.
-2. **Time range**: single token up to +40s (Desktop); 9-token verification checked REST immediately after chains and source token REST / Gateway afterwards. Full +20s / +60s target-token stability was not collected for all accounts.
-3. **Gateway**: T2–T9 source tokens were 8/8 READY. Target Gateway was tested only on T2: Desktop / Firefox / iPhone READY; Edge / Android `op9` (INVALID_SESSION). Cause unresolved.
+1. **Account count**: 9 tokens, all obtained with Chrome 142 Windows UA. T1 was `401` in the first run and `200` in the follow-up; T1–T9 were all live in the follow-up.
+2. **Time range**: single token up to +40s (Desktop); 9-token verification checked REST immediately after chains and source token REST / Gateway afterwards. The follow-up confirmed +20s / +60s REST stability for Edge/Android targets and sources; the full 48-token matrix was not collected.
+3. **Gateway**: T2–T9 source tokens were 8/8 READY. Target Gateway was tested only on T2 in the chain run: Desktop / Firefox / iPhone READY; Edge / Android `op9` (INVALID_SESSION). Follow-up fresh direct handoffs to Edge and Android both reached READY; the earlier `op9` was not reproduced, and its cause remains unresolved.
 4. **Other clients**: real tokens were Chrome 142 only. No real-token verification for other browsers / versions / Desktop channels / Phoenix.
-5. **Error cases**: wrong key returns 400 and the correct key can still exchange. Handoff token reuse 400 was not confirmed due to rate limiting. IP mismatch and expiry remain untested.
+5. **Error cases**: wrong key returns 400 and the correct key can still exchange. Handoff token reuse returned `429` (`retry_after` 1.451s, then 3596.615s) rather than `400 TOKEN_INVALID`. IP mismatch and expiry remain untested.
 6. **Rate limit**: `/auth/handoff/exchange` returned `429` with `retry_after: 3595.758` seconds. Large verification runs must be split over time.
 7. **API UA parser**: covers catalog formats. Unknown UAs can only be string-overridden with `profile`. Brave / Vivaldi / Chromium require explicit profile.
 8. **Python UA support**: `get_profile()` recomputes hints / TLS for overrides, but profile derivation from UA exists only in the Worker API.
@@ -378,19 +393,20 @@ The appearance of Firefox / Edge / Discord iOS / Discord Android sessions in `/a
 
 ### 7.1 High Priority
 
-1. **Determine the cause of Edge / Android Gateway `op9`**
-   - After the rate limit resets, retest Edge / Android Gateway READY individually with fresh handoff tokens.
-   - Candidates: TLS impersonation target (Edge = chrome154, Android = chrome131_android), client hints, `release_channel: googleRelease`, IDENTIFY `compress`, and UA / TLS combinations.
-2. **Confirm handoff token reuse returns 400**
-   - After the rate limit resets, exchange twice and confirm `400 / TOKEN_INVALID`.
-3. **+20s / +60s stability for chained target tokens**
-   - Recheck all 48 tokens (source + five targets across eight accounts) after delays.
+1. **Explain the earlier Edge / Android Gateway `op9`**
+   - Follow-up fresh direct handoffs to Edge and Android both reached Gateway READY; the earlier `op9` was not reproduced.
+   - The cause remains unidentified; monitor for recurrence and capture raw frames if it happens again.
+2. **Clarify handoff token reuse semantics**
+   - Follow-up reuse attempts returned `429` (`retry_after` 1.451s, then 3596.615s), not `400 / TOKEN_INVALID`.
+   - Determine whether `400 TOKEN_INVALID` occurs for reuse under different timing or after the long rate limit resets.
+3. **+20s / +60s stability for the full chained matrix**
+   - Follow-up confirmed +20s / +60s REST stability for Edge/Android targets and sources; the full 48-token matrix (source + five targets across eight accounts) remains to be collected.
 
 ### 7.2 Medium Priority
 
 4. **Other UA / version verification**
    - Real tokens for Chrome versions other than 142, Edge, Firefox, Safari, Desktop channels, Phoenix, Android / iOS.
-   - Verify headers generated by `mee.bar` `user_agent` / `xsp` modes with real tokens.
+   - Verify headers generated by `mee.bar/api` `user_agent` / `xsp` modes with real tokens.
 5. **Error cases**
    - IP mismatch (proxy), expired handoff token, invalid key format, invalid Content-Type.
 6. **Other Gateway hops**
@@ -404,25 +420,25 @@ The appearance of Firefox / Edge / Discord iOS / Discord Android sessions in `/a
 
 ```bash
 # List profiles
-curl -s https://mee.bar/v1/profiles | jq
+curl -s https://mee.bar/api/v1/profiles | jq
 
 # Chrome Windows identity
-curl -s https://mee.bar/v1/identity/chrome-windows | jq
+curl -s https://mee.bar/api/v1/identity/chrome-windows | jq
 
 # Derive profile from an arbitrary UA (Chrome 142)
-curl -s -X POST https://mee.bar/v1/identity \
+curl -s -X POST https://mee.bar/api/v1/identity \
   -H 'content-type: application/json' \
   -d '{
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
   }' | jq
 
 # XSP override
-curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
+curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \
   -H 'content-type: application/json' \
   -d '{"xsp": {"custom_field": "value"}}' | jq
 
 # Keep session IDs consistent
-curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
+curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \
   -H 'content-type: application/json' \
   -d '{
     "locale": "ja",
@@ -495,3 +511,6 @@ Returned `headers` and `gateway.identify` do not include `Authorization` / `toke
 - 2026-12-21: Initial version. Documented unauthenticated API contract, Chrome 142 real-token handoff, chained handoff, API arbitrary UA / XSP support, and test results.
 - 2026-12-21: Added 9-token verification. T1 401; T2–T9 eight accounts completed same-profile / 5-hop chained handoff; source Gateway READY 8/8; T2 target Gateway Edge / Android op9; wrong key and rate limit (retry_after 3595.758s).
 - 2026-12-21: Added live arbitrary UA / XSP API verification (981 checks, 0 failures), latent bug fixes (Python `get_profile` overrides, Worker XSP sync / validation / QoS / gatewayUrl guards), and test counts (Python 39 / Worker 87).
+- 2026-12-21: Added follow-up verification after the rate limit reset: T1–T9 REST 200; fresh direct Edge/Android handoffs both Gateway READY; +20s/+60s stability passed for Edge/Android; handoff token reuse returned 429 (`retry_after` 1.451s then 3596.615s), not 400 `TOKEN_INVALID`.
+- 2026-12-21: Added multi-backend TLS impersonation: `impit` preferred under `auto` where supported, plus `curl_cffi`, `primp`, `rnet`, `wreq`, and `tls_client`; integrated into handoff, seeding, apex, science submit, bootstrap, and CLI; all six backends reached HTTP/2 and Chrome 142 matched the same JA4; Python tests now 54.
+- 2026-12-21: Moved the public API under `/api` and added a docs-style landing page at `/`; legacy `/v1/*` paths redirect to `/api/v1/*` with `308`.

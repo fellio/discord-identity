@@ -4,7 +4,8 @@
 
 A public **API-key-free, Discord-token-free** API that returns Discord client identities, `X-Super-Properties`, and REST/Gateway headers. It is intended to be used like `api.sockets.lol` or `cordapi.dolfi.es`, without the caller needing a Discord token.
 
-Public URL: `https://mee.bar`
+Docs page: `https://mee.bar/`  
+API base: `https://mee.bar/api`
 
 ## Design
 
@@ -20,31 +21,32 @@ Public URL: `https://mee.bar`
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/` | API information and endpoint list |
-| `GET` | `/v1/health` | Health check |
-| `GET` | `/v1/profiles` | Profile list; filter with `?kind=web\|desktop\|mobile_app`, `?platform=windows`, `?family=chrome` |
-| `GET` | `/v1/profiles/:profile` | Profile details (aliases supported) |
-| `GET` / `POST` | `/v1/properties/:profile` | `properties` / `encoded` / `headers` / `gateway_headers`, etc. (also `/api/v2/properties/:profile`) |
-| `GET` / `POST` | `/v1/identity/:profile` | Full identity (REST headers, Gateway headers, IDENTIFY, QoS, time-spent, etc.) |
-| `GET` / `POST` | `/v1/identity` | Select with `?profile=` or body `profile` |
-| `GET` / `POST` | `/v1/properties` | Select with `?profile=` or body `profile` |
+| `GET` | `/` | Landing/documentation page |
+| `GET` | `/api` | API information and endpoint list |
+| `GET` | `/api/v1/health` | Health check |
+| `GET` | `/api/v1/profiles` | Profile list; filter with `?kind=web\|desktop\|mobile_app`, `?platform=windows`, `?family=chrome` |
+| `GET` | `/api/v1/profiles/:profile` | Profile details (aliases supported) |
+| `GET` / `POST` | `/api/v1/properties/:profile` | `properties` / `encoded` / `headers` / `gateway_headers`, etc. (also `/api/v2/properties/:profile`) |
+| `GET` / `POST` | `/api/v1/identity/:profile` | Full identity (REST headers, Gateway headers, IDENTIFY, QoS, time-spent, etc.) |
+| `GET` / `POST` | `/api/v1/identity` | Select with `?profile=` or body `profile` |
+| `GET` / `POST` | `/api/v1/properties` | Select with `?profile=` or body `profile` |
 
-`profile` accepts either an ID or an alias (for example `iphone` → `discord-ios`, `desktop-stable` → `discord-desktop-stable-windows`).
+`profile` accepts either an ID or an alias (for example `iphone` → `discord-ios`, `desktop-stable` → `discord-desktop-stable-windows`). Legacy `/v1/*` paths redirect to `/api/v1/*` with `308`.
 
 ### Examples
 
 ```bash
 # Chrome Windows identity
-curl -s https://mee.bar/v1/identity/chrome-windows | jq
+curl -s https://mee.bar/api/v1/identity/chrome-windows | jq
 
 # Desktop properties (cordapi style)
-curl -s https://mee.bar/v1/properties/discord-desktop-stable-windows | jq
+curl -s https://mee.bar/api/v1/properties/discord-desktop-stable-windows | jq
 
 # Aliases and filters
-curl -s 'https://mee.bar/v1/profiles?kind=desktop&platform=windows' | jq
+curl -s 'https://mee.bar/api/v1/profiles?kind=desktop&platform=windows' | jq
 
 # Keep the same session IDs across requests
-curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
+curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \
   -H 'content-type: application/json' \
   -d '{
     "locale": "ja",
@@ -58,7 +60,7 @@ curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
   }' | jq
 
 # Derive a profile from an arbitrary User-Agent (Chrome 142 example)
-curl -s -X POST https://mee.bar/v1/identity \
+curl -s -X POST https://mee.bar/api/v1/identity \
   -H 'content-type: application/json' \
   -d '{
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
@@ -87,7 +89,7 @@ Use query parameters for `GET` and JSON body fields for `POST`.
 | `xsp_b64` | Base64-encoded XSP JSON |
 | `tls_impersonate` | Override the returned `tls_impersonate` value |
 
-## Example response (`/v1/identity/chrome-windows`)
+## Example response (`/api/v1/identity/chrome-windows`)
 
 ```json
 {

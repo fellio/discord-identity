@@ -17,43 +17,68 @@ async function call(pathname, init = {}) {
   return { response, body, text };
 }
 
-test("root document and health", async () => {
+test("landing page, API document, health, and legacy redirects", async () => {
   const root = await call("/");
   assert.equal(root.response.status, 200);
-  assert.equal(root.body.name, "discord-identity-api");
-  assert.equal(root.body.token_required, false);
-  assert.equal(root.body.accepts_tokens_or_cookies, false);
-  assert.equal(root.response.headers.get("access-control-allow-origin"), "*");
+  assert.match(root.response.headers.get("content-type"), /^text\/html/);
+  assert.match(root.text, /discord-identity/);
+  assert.match(root.text, /https:\/\/mee\.bar\/api/);
+  assert.match(root.text, /\/api\/v1\/identity/);
+  assert.equal(root.body, null);
 
-  const health = await call("/v1/health");
+  const api = await call("/api");
+  assert.equal(api.response.status, 200);
+  assert.equal(api.body.name, "discord-identity-api");
+  assert.equal(api.body.token_required, false);
+  assert.equal(api.body.accepts_tokens_or_cookies, false);
+  assert.equal(api.body.base_url, "https://example.test/api");
+  assert.equal(api.body.endpoints.health, "GET /api/v1/health");
+  assert.equal(
+    api.body.examples.identity,
+    "https://example.test/api/v1/identity/chrome-windows",
+  );
+  assert.equal(api.response.headers.get("access-control-allow-origin"), "*");
+
+  const health = await call("/api/v1/health");
   assert.equal(health.response.status, 200);
   assert.deepEqual(health.body, {
     ok: true,
     service: "discord-identity-api",
     version: "1",
   });
+
+  const legacy = await call("/v1/health?x=1");
+  assert.equal(legacy.response.status, 308);
+  assert.equal(
+    legacy.response.headers.get("location"),
+    "https://example.test/api/v1/health?x=1",
+  );
+
+  const docs = await call("/docs");
+  assert.equal(docs.response.status, 302);
+  assert.equal(docs.response.headers.get("location"), "/");
 });
 
 test("profile list and filters", async () => {
-  const all = await call("/v1/profiles");
+  const all = await call("/api/v1/profiles");
   assert.equal(all.response.status, 200);
   assert.equal(all.body.count, 60);
   assert.ok(all.body.profiles.some((profile) => profile.id === "chrome-windows"));
   assert.equal(all.body.aliases.iphone, "discord-ios");
 
-  const desktop = await call("/v1/profiles?kind=desktop&platform=windows");
+  const desktop = await call("/api/v1/profiles?kind=desktop&platform=windows");
   assert.equal(desktop.response.status, 200);
   assert.ok(desktop.body.count > 0);
   assert.ok(desktop.body.profiles.every((profile) => profile.kind === "desktop"));
   assert.ok(desktop.body.profiles.every((profile) => profile.platform === "windows"));
 
-  const invalid = await call("/v1/profiles?kind=nope");
+  const invalid = await call("/api/v1/profiles?kind=nope");
   assert.equal(invalid.response.status, 400);
   assert.equal(invalid.body.error, "invalid_filter");
 });
 
 test("profile detail and aliases", async () => {
-  const detail = await call("/v1/profiles/iphone");
+  const detail = await call("/api/v1/profiles/iphone");
   assert.equal(detail.response.status, 200);
   assert.equal(detail.body.profile.id, "discord-ios");
   assert.ok(detail.body.aliases.includes("iphone"));
@@ -71,7 +96,7 @@ test("GET identity returns coherent identity without credentials", async () => {
     fingerprint: "fp-test",
     installation_id: "inst-test",
   });
-  const { response, body } = await call(`/v1/identity/chrome-windows?${query}`);
+  const { response, body } = await call(`/api/v1/identity/chrome-windows?${query}`);
   assert.equal(response.status, 200);
   assert.equal(body.profile.id, "chrome-windows");
   assert.equal(body.identity.locale, "ja");
@@ -99,7 +124,7 @@ test("GET identity returns coherent identity without credentials", async () => {
 });
 
 test("POST identity supports aliases and mobile profile", async () => {
-  const { response, body } = await call("/v1/identity", {
+  const { response, body } = await call("/api/v1/identity", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ profile: "iphone", locale: "ja", app_state: "active" }),
@@ -118,7 +143,7 @@ test("POST identity supports aliases and mobile profile", async () => {
 });
 
 test("properties endpoint and cordapi-style alias", async () => {
-  const properties = await call("/v1/properties/discord-desktop-stable-windows");
+  const properties = await call("/api/v1/properties/discord-desktop-stable-windows");
   assert.equal(properties.response.status, 200);
   assert.equal(properties.body.profile.id, "discord-desktop-stable-windows");
   assert.equal(properties.body.properties.browser, "Discord Client");
@@ -135,9 +160,9 @@ test("properties endpoint and cordapi-style alias", async () => {
 
 test("tokens and cookies are rejected without echoing values", async () => {
   for (const pathname of [
-    "/v1/identity/chrome-windows?token=SUPER_SECRET",
-    "/v1/identity/chrome-windows?authorization=SUPER_SECRET",
-    "/v1/identity/chrome-windows?cookies=SUPER_SECRET",
+    "/api/v1/identity/chrome-windows?token=SUPER_SECRET",
+    "/api/v1/identity/chrome-windows?authorization=SUPER_SECRET",
+    "/api/v1/identity/chrome-windows?cookies=SUPER_SECRET",
     "/api/v2/properties/chrome-windows?access_token=SUPER_SECRET",
   ]) {
     const result = await call(pathname);
@@ -146,7 +171,7 @@ test("tokens and cookies are rejected without echoing values", async () => {
     assert.equal(result.text.includes("SUPER_SECRET"), false);
   }
 
-  const bodyResult = await call("/v1/identity", {
+  const bodyResult = await call("/api/v1/identity", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ profile: "chrome-windows", handoff_token: "SUPER_SECRET" }),
@@ -157,23 +182,23 @@ test("tokens and cookies are rejected without echoing values", async () => {
 });
 
 test("validation errors", async () => {
-  const missingProfile = await call("/v1/identity");
+  const missingProfile = await call("/api/v1/identity");
   assert.equal(missingProfile.response.status, 400);
   assert.equal(missingProfile.body.error, "profile_required");
 
-  const unknown = await call("/v1/identity/does-not-exist");
+  const unknown = await call("/api/v1/identity/does-not-exist");
   assert.equal(unknown.response.status, 404);
   assert.equal(unknown.body.error, "PROFILE_NOT_FOUND");
 
-  const badState = await call("/v1/identity/chrome-windows?app_state=nope");
+  const badState = await call("/api/v1/identity/chrome-windows?app_state=nope");
   assert.equal(badState.response.status, 400);
   assert.equal(badState.body.error, "invalid_option");
 
-  const unsupported = await call("/v1/identity/chrome-windows?foo=bar");
+  const unsupported = await call("/api/v1/identity/chrome-windows?foo=bar");
   assert.equal(unsupported.response.status, 400);
   assert.equal(unsupported.body.error, "unsupported_option");
 
-  const invalidJson = await call("/v1/identity", {
+  const invalidJson = await call("/api/v1/identity", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: "{not json",
@@ -182,26 +207,26 @@ test("validation errors", async () => {
   assert.equal(invalidJson.body.error, "invalid_json");
 
   const badTimestamp = await call(
-    "/v1/identity/chrome-windows?initialization_timestamp=nope",
+    "/api/v1/identity/chrome-windows?initialization_timestamp=nope",
   );
   assert.equal(badTimestamp.response.status, 400);
   assert.equal(badTimestamp.body.error, "invalid_option");
 });
 
 test("method and CORS handling", async () => {
-  const options = await call("/v1/identity/chrome-windows", { method: "OPTIONS" });
+  const options = await call("/api/v1/identity/chrome-windows", { method: "OPTIONS" });
   assert.equal(options.response.status, 204);
   assert.equal(options.response.headers.get("access-control-allow-origin"), "*");
   assert.equal(options.response.headers.get("access-control-allow-methods"), "GET, POST, OPTIONS");
 
-  const notAllowed = await call("/v1/identity/chrome-windows", { method: "DELETE" });
+  const notAllowed = await call("/api/v1/identity/chrome-windows", { method: "DELETE" });
   assert.equal(notAllowed.response.status, 405);
   assert.equal(notAllowed.body.error, "method_not_allowed");
   assert.equal(notAllowed.body.details.allow, "GET, POST, OPTIONS");
 });
 
 test("identity response ignores incoming Authorization header", async () => {
-  const result = await call("/v1/identity/chrome-windows", {
+  const result = await call("/api/v1/identity/chrome-windows", {
     headers: { authorization: "Bearer SHOULD_NOT_BE_FORWARDED" },
   });
   assert.equal(result.response.status, 200);
@@ -214,7 +239,7 @@ test("custom user_agent derives a matching profile", async () => {
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
     "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
   const query = new URLSearchParams({ user_agent: ua });
-  const { response, body } = await call(`/v1/identity?${query}`);
+  const { response, body } = await call(`/api/v1/identity?${query}`);
   assert.equal(response.status, 200);
   assert.equal(body.profile.id, "chrome-windows");
   assert.equal(body.profile.browser_version, "142.0.0.0");
@@ -234,7 +259,7 @@ test("custom user_agent works with explicit profile and rejects mismatch", async
   const chrome142 =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
     "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
-  const explicit = await call("/v1/identity", {
+  const explicit = await call("/api/v1/identity", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ profile: "brave-windows", user_agent: chrome142 }),
@@ -246,7 +271,7 @@ test("custom user_agent works with explicit profile and rejects mismatch", async
 
   const firefox =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0";
-  const mismatch = await call("/v1/identity/chrome-windows", {
+  const mismatch = await call("/api/v1/identity/chrome-windows", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ user_agent: firefox }),
@@ -254,7 +279,7 @@ test("custom user_agent works with explicit profile and rejects mismatch", async
   assert.equal(mismatch.response.status, 400);
   assert.equal(mismatch.body.error, "USER_AGENT_MISMATCH");
 
-  const unsupported = await call("/v1/identity", {
+  const unsupported = await call("/api/v1/identity", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ user_agent: "MyCustomClient/1.0" }),
@@ -269,7 +294,7 @@ test("xsp override merges into properties, headers and IDENTIFY", async () => {
     browser_version: "999.0.0.0",
     custom_field: "custom-value",
   };
-  const { response, body } = await call("/v1/identity/chrome-windows", {
+  const { response, body } = await call("/api/v1/identity/chrome-windows", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ xsp: override }),
@@ -288,13 +313,13 @@ test("xsp override merges into properties, headers and IDENTIFY", async () => {
     "base64",
   );
   const viaB64 = await call(
-    `/v1/identity/chrome-windows?xsp_b64=${encodeURIComponent(base64)}`,
+    `/api/v1/identity/chrome-windows?xsp_b64=${encodeURIComponent(base64)}`,
   );
   assert.equal(viaB64.response.status, 200);
   assert.equal(viaB64.body.properties.custom_field, "b64-value");
 
   const viaJsonString = await call(
-    `/v1/identity/chrome-windows?xsp=${encodeURIComponent(
+    `/api/v1/identity/chrome-windows?xsp=${encodeURIComponent(
       JSON.stringify({ custom_field: "json-string-value" }),
     )}`,
   );
@@ -303,7 +328,7 @@ test("xsp override merges into properties, headers and IDENTIFY", async () => {
 });
 
 test("xsp validation rejects invalid and dangerous payloads", async () => {
-  const arrayBody = await call("/v1/identity/chrome-windows", {
+  const arrayBody = await call("/api/v1/identity/chrome-windows", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ xsp: ["not", "object"] }),
@@ -312,12 +337,12 @@ test("xsp validation rejects invalid and dangerous payloads", async () => {
   assert.equal(arrayBody.body.error, "invalid_option");
 
   const badB64 = await call(
-    "/v1/identity/chrome-windows?xsp_b64=not-base64-json",
+    "/api/v1/identity/chrome-windows?xsp_b64=not-base64-json",
   );
   assert.equal(badB64.response.status, 400);
   assert.equal(badB64.body.error, "invalid_option");
 
-  const protoBody = await call("/v1/identity/chrome-windows", {
+  const protoBody = await call("/api/v1/identity/chrome-windows", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: '{"xsp":{"__proto__":{"polluted":true}}}',
@@ -325,7 +350,7 @@ test("xsp validation rejects invalid and dangerous payloads", async () => {
   assert.equal(protoBody.response.status, 400);
   assert.equal(protoBody.body.error, "invalid_option");
 
-  const badUa = await call("/v1/identity/chrome-windows", {
+  const badUa = await call("/api/v1/identity/chrome-windows", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ xsp: { browser_user_agent: 123 } }),
@@ -338,7 +363,7 @@ test("xsp session fields stay consistent with identity, headers and OP41", async
   const launchId = "11111111-1111-4111-8111-111111111111";
   const signature = "22222222-2222-4222-8222-222222222222";
   const heartbeat = "33333333-3333-4333-8333-333333333333";
-  const { response, body } = await call("/v1/identity/chrome-windows", {
+  const { response, body } = await call("/api/v1/identity/chrome-windows", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -373,7 +398,7 @@ test("custom user_agent can come from xsp.browser_user_agent", async () => {
   const ua =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
     "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
-  const { response, body } = await call("/v1/identity", {
+  const { response, body } = await call("/api/v1/identity", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ xsp: { browser_user_agent: ua, custom: "1" } }),
