@@ -102,7 +102,8 @@ Handoff tokens are single-use and can only be exchanged from the same IP that cr
   - `GET /` — landing/docs page
   - `GET /api` — API information and endpoint list
   - `GET /api/v1/health`
-  - `GET /api/v1/profiles`
+  - `GET /api/v1/platforms` / `GET /api/v1/platforms/:platform`
+  - `GET /api/v1/profiles` (`facets`; `?kind=`, `?platform=`, `?family=`, platform aliases, `400 invalid_filter` on unknown filters)
   - `GET /api/v1/profiles/:profile`
   - `GET|POST /api/v1/properties/:profile` (also `/api/v2/properties/:profile`)
   - `GET|POST /api/v1/identity/:profile`
@@ -127,15 +128,16 @@ Handoff tokens are single-use and can only be exchanged from the same IP that cr
 | Target | Command | Result |
 |---|---|---|
 | Python | `python3 -m compileall -q .` + `python3 -m unittest discover -s tests -v` | **54 tests passed** |
-| Worker | `cd worker && npm test` | **87 tests passed** |
+| Worker | `cd worker && npm test` | **89 tests passed** |
 
-Breakdown of the 87 Worker tests:
+Breakdown of the 89 Worker tests:
 
 - Python parity for all 60 profiles (XSP, encoded, REST headers, Gateway headers, IDENTIFY, OP40/OP41, describe)
 - UA parse / `applyUserAgentToProfile` round-trip for all 60 profiles
 - `profileFromUserAgent` derivation for unambiguous stable profiles
 - Chrome 142 client hints / TLS target verification
 - API tests (profiles, identity, properties, CORS, errors, token/cookie rejection, arbitrary UA, XSP overrides, XSP session field sync, XSP validation)
+- Platform/OS tests (`/api/v1/platforms`, `/api/v1/platforms/:platform`, aliases, filter validation, facets, OS-specific examples, per-OS identity/properties/tls coverage, landing-page OS tabs)
 - QoS heartbeat string version conversion and `gatewayUrl(null)` null safety
 
 ### 4.2 Unauthenticated API Contract Probes
@@ -593,3 +595,4 @@ The same matrix was re-run on 2026-12-21 15:14–15:15 (+0400) with the `impit` 
 - 2026-12-21: Added Chrome version drift investigation (Chrome 148 → 149): public sources reviewed, provided-token verification (Chrome 142→143/149, handoff-minted Chrome 148→149, partial XSP/UA version mismatches) all returned REST 200 and Gateway READY; exact identities remained 200 at +10s.
 - 2026-12-21: Added `tls` impersonation metadata to the public API (`/api/v1/tls/:profile`, and in identity/properties/profile-detail responses) with per-backend targets and recommended backend; Cloudflare Workers cannot change their own TLS fingerprint, so the API exposes targets for the local Python `create_tls_session()`.
 - 2026-12-21: Re-ran the Chrome version drift matrix with `impit` TLS impersonation: REST 200, Gateway READY, exact identities 200 at +10s, T1–T9 all alive; Chrome 148/149 map to `chrome142` under `impit` (no `chrome146` identifier); occasional transient Gateway `op9` on rapid repeated IDENTIFY resolved on retry.
+- 2026-12-21: Added full OS/platform coverage to the public API and landing page: `/api/v1/platforms`, `/api/v1/platforms/:platform` (Windows 15, macOS 16, Linux 15, Android 9, iOS 5; 60 total), platform aliases (`mac`/`osx`/`darwin`/`win`/`iphone`/`ipad`), `facets` + filter validation on `/api/v1/profiles`, OS-specific examples in `/api`, and a `Platforms & OS` selector with dynamic per-OS profile browser on `https://mee.bar/`; Worker tests 89. Deployed Worker version `4b2955aa-6cfa-466d-b315-706d19003301`. Live verification: all 60 profiles × identity/properties/tls = 180 requests, 0 failures; all platform endpoints/aliases/filters/errors and UA derivation across Windows/macOS/Linux/Android/iOS passed; headless Chrome confirmed all 5 OS tabs render correct profile counts (15/16/15/9/5) with no console errors.

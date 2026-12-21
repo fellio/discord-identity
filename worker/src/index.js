@@ -62,6 +62,78 @@ const OPTION_FIELDS = new Set([
   "xsp_b64",
 ]);
 
+const PLATFORM_ORDER = ["windows", "macos", "linux", "android", "ios"];
+const PLATFORM_ALIASES = {
+  windows: "windows",
+  win: "windows",
+  win32: "windows",
+  win64: "windows",
+  macos: "macos",
+  mac: "macos",
+  osx: "macos",
+  darwin: "macos",
+  macosx: "macos",
+  "mac os x": "macos",
+  linux: "linux",
+  android: "android",
+  ios: "ios",
+  iphone: "ios",
+  ipad: "ios",
+};
+
+function normalizePlatform(value) {
+  if (value === null || value === undefined) return "";
+  const raw = String(value).trim().toLowerCase();
+  if (!raw) return "";
+  return PLATFORM_ALIASES[raw] || raw;
+}
+
+function profileFacets() {
+  const profiles = listProfiles();
+  const platforms = {};
+  const kinds = {};
+  const families = {};
+  for (const profile of profiles) {
+    platforms[profile.platform] = (platforms[profile.platform] || 0) + 1;
+    kinds[profile.kind] = (kinds[profile.kind] || 0) + 1;
+    families[profile.family] = (families[profile.family] || 0) + 1;
+  }
+  return { platforms, kinds, families };
+}
+
+function platformSummaries() {
+  const profiles = listProfiles();
+  const grouped = new Map();
+  for (const profile of profiles) {
+    if (!grouped.has(profile.platform)) {
+      grouped.set(profile.platform, {
+        id: profile.platform,
+        count: 0,
+        kinds: {},
+        families: [],
+        profiles: [],
+        examples: {},
+      });
+    }
+    const entry = grouped.get(profile.platform);
+    entry.count += 1;
+    entry.kinds[profile.kind] = (entry.kinds[profile.kind] || 0) + 1;
+    if (!entry.families.includes(profile.family)) entry.families.push(profile.family);
+    entry.profiles.push(profile.id);
+    if (!entry.examples[profile.kind]) entry.examples[profile.kind] = profile.id;
+  }
+  const order = [
+    ...PLATFORM_ORDER.filter((platform) => grouped.has(platform)),
+    ...[...grouped.keys()].filter((platform) => !PLATFORM_ORDER.includes(platform)).sort(),
+  ];
+  return order.map((platform) => {
+    const entry = grouped.get(platform);
+    entry.families.sort();
+    entry.profiles.sort();
+    return entry;
+  });
+}
+
 const CORS_HEADERS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, OPTIONS",
@@ -429,6 +501,7 @@ function rootDocument(url) {
     accepts_tokens_or_cookies: false,
     endpoints: {
       health: "GET /api/v1/health",
+      platforms: "GET /api/v1/platforms; GET /api/v1/platforms/:platform",
       profiles: "GET /api/v1/profiles?kind=&platform=&family=",
       profile: "GET /api/v1/profiles/:profile",
       tls: "GET /api/v1/tls/:profile",
@@ -437,6 +510,7 @@ function rootDocument(url) {
       identity:
         "GET|POST /api/v1/identity/:profile; also GET|POST /api/v1/identity with ?profile= or body.profile",
     },
+    platforms: platformSummaries().map((entry) => entry.id),
     options: [
       "locale",
       "timezone",
@@ -456,8 +530,18 @@ function rootDocument(url) {
     ],
     examples: {
       identity: `${base}/v1/identity/chrome-windows`,
+      identity_windows: `${base}/v1/identity/chrome-windows`,
+      identity_macos: `${base}/v1/identity/chrome-macos`,
+      identity_linux: `${base}/v1/identity/chrome-linux`,
+      identity_android: `${base}/v1/identity/chrome-android`,
+      identity_ios: `${base}/v1/identity/safari-ios`,
       properties: `${base}/v1/properties/discord-desktop-stable-windows`,
+      properties_macos: `${base}/v1/properties/discord-desktop-stable-macos`,
+      properties_linux: `${base}/v1/properties/discord-desktop-stable-linux`,
+      platforms: `${base}/v1/platforms`,
       profiles: `${base}/v1/profiles?kind=desktop`,
+      profiles_linux: `${base}/v1/profiles?platform=linux`,
+      profiles_macos: `${base}/v1/profiles?platform=macos`,
       custom_ua: `${base}/v1/identity?user_agent=${encodeURIComponent(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
       )}`,
@@ -467,6 +551,7 @@ function rootDocument(url) {
       "Discord tokens and cookies are rejected by this API.",
       "Reuse the returned identity fields across requests for one coherent session.",
       "Omit profile and pass user_agent to derive a matching profile; xsp/super_properties/xsp_b64 override X-Super-Properties fields.",
+      "Platforms: windows, macos, linux, android, ios (platform filter accepts aliases such as mac/osx/darwin, win, iphone/ipad).",
     ],
   };
 }
@@ -515,16 +600,85 @@ async function handle(request) {
     if (!isGet) return methodNotAllowed("GET, OPTIONS");
     return jsonResponse({ ok: true, service: "discord-identity-api", version: "1" });
   }
+  if (segments[0] === "v1" && segments[1] === "platforms") {
+    if (!isGet) return methodNotAllowed("GET, OPTIONS");
+    const platforms = platformSummaries();
+    if (segments.length === 2) {
+      const raw = url.searchParams.get("platform");
+      if (!raw) {
+        return jsonResponse({
+          count: platforms.length,
+          total: listProfiles().length,
+          platforms,
+        });
+      }
+      const platformId = normalizePlatform(raw);
+      const match = platforms.find((entry) => entry.id === platformId);
+      if (!match) {
+        throw new HttpError(
+          400,
+          "invalid_filter",
+          `Unknown platform ${raw}; available: ${platforms.map((entry) => entry.id).join(", ")}`,
+          { available: platforms.map((entry) => entry.id) },
+        );
+      }
+      return jsonResponse({
+        platform: match,
+        profiles: listProfiles()
+          .filter((profile) => profile.platform === match.id)
+          .map(profileSummary),
+      });
+    }
+    if (segments.length === 3) {
+      const raw = segments[2];
+      const platformId = normalizePlatform(raw);
+      const match = platforms.find((entry) => entry.id === platformId);
+      if (!match) {
+        throw new HttpError(
+          400,
+          "invalid_filter",
+          `Unknown platform ${raw}; available: ${platforms.map((entry) => entry.id).join(", ")}`,
+          { available: platforms.map((entry) => entry.id) },
+        );
+      }
+      return jsonResponse({
+        platform: match,
+        profiles: listProfiles()
+          .filter((profile) => profile.platform === match.id)
+          .map(profileSummary),
+      });
+    }
+    return errorResponse(404, "not_found", "Not found");
+  }
   if (segments[0] === "v1" && segments[1] === "profiles") {
     if (!isGet) return methodNotAllowed("GET, OPTIONS");
     if (segments.length === 2) {
       const kind = url.searchParams.get("kind");
-      const platform = url.searchParams.get("platform");
+      const rawPlatform = url.searchParams.get("platform");
+      const platform = normalizePlatform(rawPlatform);
       const family = url.searchParams.get("family");
+      const facets = profileFacets();
       if (kind && !KINDS.has(kind)) {
         throw new HttpError(400, "invalid_filter", "kind must be web, desktop, or mobile_app");
       }
-      const profiles = listProfiles().filter(
+      if (platform && !facets.platforms[platform]) {
+        throw new HttpError(
+          400,
+          "invalid_filter",
+          `platform must be one of: ${Object.keys(facets.platforms).join(", ")}`,
+          { available: Object.keys(facets.platforms) },
+        );
+      }
+      if (family && !facets.families[family]) {
+        throw new HttpError(
+          400,
+          "invalid_filter",
+          `family must be one of: ${Object.keys(facets.families).sort().join(", ")}`,
+          { available: Object.keys(facets.families).sort() },
+        );
+      }
+      const allProfiles = listProfiles();
+      const profiles = allProfiles.filter(
         (profile) =>
           (!kind || profile.kind === kind) &&
           (!platform || profile.platform === platform) &&
@@ -532,6 +686,13 @@ async function handle(request) {
       );
       return jsonResponse({
         count: profiles.length,
+        total: allProfiles.length,
+        filters: {
+          kind: kind || null,
+          platform: platform || null,
+          family: family || null,
+        },
+        facets,
         profiles: profiles.map(profileSummary),
         aliases: listAliases(),
       });

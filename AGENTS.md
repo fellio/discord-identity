@@ -28,7 +28,7 @@ cd worker && npm test
 cd worker && npm run export
 ```
 
-Test baseline: **Python 54 tests**, **Worker 87 tests**, all passing.
+Test baseline: **Python 54 tests**, **Worker 89 tests**, all passing.
 
 ## Non-negotiable invariants
 
@@ -79,7 +79,7 @@ worker/
 ├── src/useragent.js UA parsing, profile derivation, custom UA overrides
 ├── src/profiles.js  generated from Python catalog (do not edit)
 ├── scripts/export_data.py  Python -> profiles.js + test/fixtures.json
-├── test/            Node API/UA/XSP tests + Python parity fixtures (87 tests)
+├── test/            Node API/UA/XSP tests + Python parity fixtures (89 tests)
 ├── wrangler.jsonc   Workers config
 ├── README.md        API documentation (English)
 └── README.ja.md     API documentation (Japanese)
@@ -222,6 +222,7 @@ Header behavior:
 - The Worker is stateless. Callers pass `launch_id`, `launch_signature`, `heartbeat_session_id`, `device_vendor_id`, and `initialization_timestamp` back on subsequent requests; heartbeat rotation is the caller's responsibility.
 - `src/profiles.js` and `test/fixtures.json` are generated from the Python catalog/fixtures. After changing profiles/properties/identity behavior, run `cd worker && npm run export` and keep all 60-profile parity tests passing.
 - `src/useragent.js` parses all catalog UAs and derives profiles when `profile` is omitted. `user_agent` + `xsp`/`super_properties`/`xsp_b64` overrides must stay reflected in `properties`, `encoded`, headers, and IDENTIFY. Keep the 60-profile UA round-trip tests passing.
+- OS/platform coverage: `/api/v1/platforms` and `/api/v1/platforms/:platform` expose per-OS counts, kinds, families, profile IDs, and examples; `/api/v1/profiles` returns `facets` (`platforms`, `kinds`, `families`), normalizes platform aliases (`win`/`mac`/`osx`/`darwin`/`iphone`/`ipad` etc.), and rejects unknown `kind`/`platform`/`family` filters with `400 invalid_filter` and `details.available`. The root `/api` document lists `endpoints.platforms`, `platforms`, and OS-specific example URLs. The landing page (`src/landing.js`) has a `Platforms & OS` section with OS tabs, a dynamic per-OS profile browser backed by `/api/v1/profiles`, and per-OS examples. Do not invent unverified OS profiles (for example ChromeOS).
 - Run `cd worker && npm test`; keep all parity/UA/API tests passing. The Worker has no API-key auth by design.
 - Keep Worker docs bilingual: `worker/README.md` is English and `worker/README.ja.md` is Japanese. Root docs use `README.md` / `README.ja.md`; report uses `REPORT.md` / `REPORT.ja.md`.
 
@@ -420,6 +421,7 @@ Read this before changing identity logic. Most rules above exist because of a co
 - TLS impersonation backends (2026-12-21): added `create_tls_session`/`create_http_session` with `impit` preferred under `auto` where supported, plus `primp`, `rnet`, `wreq`, and `tls_client` adapters; integrated into handoff, seeding, apex, science submit, `/app` bootstrap, and CLI `--tls-backend`; 54 Python tests pass; all six backends reached HTTP/2 and Chrome 142 matched the same JA4; `bootstrap_identity()` with `impit` succeeded.
 - Chrome version drift verification (2026-12-21): public sources reviewed (discord.py-self#954 including aamiaa's API-only browser_version result, better.py-self#39, discord-join-requests#8); with the provided Chrome 142 tokens, Chrome 143/149 identities, a handoff-minted Chrome 148 token used with Chrome 149 identity, and partial XSP/UA version mismatches all returned REST 200 + Gateway READY; exact identities stayed 200 at +10s; T1–T9 all 200 afterward. Re-run with `impit` TLS impersonation (REST/handoff) gave the same result; Chrome 148/149 map to `chrome142` under `impit`; occasional transient Gateway `op9` on rapid repeated IDENTIFY resolved on retry. Details in `REPORT.md` section 10 / `REPORT.ja.md`.
 - Public API TLS metadata (2026-12-21): `/api/v1/tls/:profile` and a `tls` block in identity/properties/profile-detail responses expose per-backend targets (`curl_cffi`, `impit`, `primp`, `rnet`, `wreq`, `tls_client`), recommended backend/target, and priority; Cloudflare Workers cannot change their own TLS fingerprint, so these are for the local Python `create_tls_session()`. Deployed to `mee.bar`.
+- Public API OS/platform coverage (2026-12-21): added `/api/v1/platforms` and `/api/v1/platforms/:platform` (Windows 15, macOS 16, Linux 15, Android 9, iOS 5; 60 total), `facets` + filter validation/aliases on `/api/v1/profiles`, OS examples in the root `/api` document, and a `Platforms & OS` selector/profile browser on the landing page; Worker tests 89. Deployed to `mee.bar`.
 - General authenticated E2E (login/IDENTIFY outside the handoff test) remains unrun; no credential search was performed.
 
 ## Generated files and temporary artifacts

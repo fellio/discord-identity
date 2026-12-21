@@ -24,6 +24,12 @@ test("landing page, API document, health, and legacy redirects", async () => {
   assert.match(root.text, /discord-identity/);
   assert.match(root.text, /https:\/\/mee\.bar\/api/);
   assert.match(root.text, /\/api\/v1\/identity/);
+  assert.match(root.text, /id="platforms"/);
+  assert.match(root.text, /\/api\/v1\/platforms/);
+  assert.match(root.text, /data-platform="macos"/);
+  assert.match(root.text, /data-platform="linux"/);
+  assert.match(root.text, /data-platform="android"/);
+  assert.match(root.text, /data-platform="ios"/);
   assert.equal(root.body, null);
 
   const api = await call("/api");
@@ -120,6 +126,91 @@ test("profile list and filters", async () => {
   const invalid = await call("/api/v1/profiles?kind=nope");
   assert.equal(invalid.response.status, 400);
   assert.equal(invalid.body.error, "invalid_filter");
+});
+
+test("platforms endpoint and OS coverage", async () => {
+  const platforms = await call("/api/v1/platforms");
+  assert.equal(platforms.response.status, 200);
+  assert.equal(platforms.body.count, 5);
+  assert.equal(platforms.body.total, 60);
+  const ids = platforms.body.platforms.map((platform) => platform.id);
+  assert.deepEqual(ids, ["windows", "macos", "linux", "android", "ios"]);
+  const counts = Object.fromEntries(
+    platforms.body.platforms.map((platform) => [platform.id, platform.count]),
+  );
+  assert.deepEqual(counts, { windows: 15, macos: 16, linux: 15, android: 9, ios: 5 });
+  for (const platform of platforms.body.platforms) {
+    assert.ok(platform.profiles.length === platform.count);
+    assert.ok(platform.families.length > 0);
+    assert.ok(Object.keys(platform.examples).length > 0);
+  }
+
+  const macos = await call("/api/v1/platforms/macos");
+  assert.equal(macos.response.status, 200);
+  assert.equal(macos.body.platform.id, "macos");
+  assert.ok(macos.body.profiles.some((profile) => profile.id === "chrome-macos"));
+  assert.ok(macos.body.profiles.some((profile) => profile.id === "discord-desktop-stable-macos"));
+
+  const macAlias = await call("/api/v1/platforms/mac");
+  assert.equal(macAlias.response.status, 200);
+  assert.equal(macAlias.body.platform.id, "macos");
+
+  const linuxByQuery = await call("/api/v1/platforms?platform=linux");
+  assert.equal(linuxByQuery.response.status, 200);
+  assert.equal(linuxByQuery.body.platform.id, "linux");
+  assert.ok(linuxByQuery.body.profiles.some((profile) => profile.id === "discord-phoenix-stable-linux"));
+
+  const iosAlias = await call("/api/v1/platforms/iphone");
+  assert.equal(iosAlias.response.status, 200);
+  assert.equal(iosAlias.body.platform.id, "ios");
+
+  const unknownPlatform = await call("/api/v1/platforms/beos");
+  assert.equal(unknownPlatform.response.status, 400);
+  assert.equal(unknownPlatform.body.error, "invalid_filter");
+
+  const list = await call("/api/v1/profiles?platform=mac");
+  assert.equal(list.response.status, 200);
+  assert.equal(list.body.count, 16);
+  assert.equal(list.body.total, 60);
+  assert.equal(list.body.filters.platform, "macos");
+  assert.equal(list.body.facets.platforms.linux, 15);
+  assert.equal(list.body.facets.kinds.mobile_app, 6);
+  assert.ok(list.body.profiles.every((profile) => profile.platform === "macos"));
+
+  const badPlatform = await call("/api/v1/profiles?platform=beos");
+  assert.equal(badPlatform.response.status, 400);
+  assert.equal(badPlatform.body.error, "invalid_filter");
+  assert.ok(badPlatform.body.details.available.includes("linux"));
+
+  const badFamily = await call("/api/v1/profiles?family=netscape");
+  assert.equal(badFamily.response.status, 400);
+  assert.equal(badFamily.body.error, "invalid_filter");
+
+  const osSamples = {
+    windows: ["chrome-windows", "discord-desktop-stable-windows", "discord-phoenix-stable-windows"],
+    macos: ["chrome-macos", "safari-macos", "discord-desktop-stable-macos"],
+    linux: ["chrome-linux", "firefox-linux", "discord-desktop-stable-linux"],
+    android: ["chrome-android", "firefox-android", "discord-android"],
+    ios: ["safari-ios", "chrome-ios", "discord-ios"],
+  };
+  for (const [platform, profiles] of Object.entries(osSamples)) {
+    for (const profileId of profiles) {
+      const identity = await call(`/api/v1/identity/${profileId}`);
+      assert.equal(identity.response.status, 200, `${profileId} identity`);
+      assert.equal(identity.body.profile.platform, platform);
+      assert.ok(identity.body.headers["User-Agent"]);
+      const properties = await call(`/api/v1/properties/${profileId}`);
+      assert.equal(properties.response.status, 200, `${profileId} properties`);
+      const tls = await call(`/api/v1/tls/${profileId}`);
+      assert.equal(tls.response.status, 200, `${profileId} tls`);
+    }
+  }
+
+  const root = await call("/api");
+  assert.equal(root.body.endpoints.platforms, "GET /api/v1/platforms; GET /api/v1/platforms/:platform");
+  assert.deepEqual(root.body.platforms, ["windows", "macos", "linux", "android", "ios"]);
+  assert.equal(root.body.examples.identity_macos, "https://example.test/api/v1/identity/chrome-macos");
+  assert.equal(root.body.examples.identity_linux, "https://example.test/api/v1/identity/chrome-linux");
 });
 
 test("profile detail and aliases", async () => {

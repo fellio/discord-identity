@@ -319,6 +319,37 @@ export const LANDING_HTML = `<!doctype html>
     }
     .pill.get { color: #57f287; border-color: rgba(87, 242, 135, 0.35); background: rgba(87, 242, 135, 0.08); }
     .pill.post { color: #faa61a; border-color: rgba(250, 166, 26, 0.35); background: rgba(250, 166, 26, 0.08); }
+    .os-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 4px; }
+    .os-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-muted);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+    }
+    .os-tab:hover { border-color: var(--accent); color: var(--text); }
+    .os-tab.active { border-color: var(--accent-strong); background: var(--accent-soft); color: var(--text); }
+    .os-count {
+      display: inline-block;
+      min-width: 20px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-faint);
+      text-align: center;
+    }
+    .os-tab.active .os-count { color: var(--accent); border-color: var(--accent); }
     .links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
     .link-card {
       display: block;
@@ -400,6 +431,7 @@ export const LANDING_HTML = `<!doctype html>
       <a class="nav-link" href="#authentication">Authentication</a>
       <div class="nav-section">API reference</div>
       <a class="nav-link" href="#endpoints">Endpoints</a>
+      <a class="nav-link" href="#platforms">Platforms &amp; OS</a>
       <a class="nav-link" href="#profiles">Profiles</a>
       <a class="nav-link" href="#identity">Identity response</a>
       <a class="nav-link" href="#custom-ua">Custom UA &amp; XSP</a>
@@ -434,6 +466,7 @@ export const LANDING_HTML = `<!doctype html>
           <span class="badge"><strong>No API key</strong></span>
           <span class="badge"><strong>No Discord token</strong></span>
           <span class="badge"><strong>60 profiles</strong></span>
+          <span class="badge"><strong>5 platforms</strong></span>
           <span class="badge"><strong>CORS enabled</strong></span>
         </div>
         <div class="actions">
@@ -449,11 +482,18 @@ export const LANDING_HTML = `<!doctype html>
         <p>No authentication is required. The API base URL is <code>https://mee.bar/api</code>. Legacy <code>/v1/*</code> URLs redirect with <code>308</code> to <code>/api/v1/*</code>.</p>
         <div class="code-block">
           <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code># Fetch a complete Chrome identity
+          <pre><code># Chrome identity for each OS
 curl -s https://mee.bar/api/v1/identity/chrome-windows | jq
+curl -s https://mee.bar/api/v1/identity/chrome-macos | jq
+curl -s https://mee.bar/api/v1/identity/chrome-linux | jq
+curl -s https://mee.bar/api/v1/identity/chrome-android | jq
+curl -s https://mee.bar/api/v1/identity/safari-ios | jq
 
-# List profiles
-curl -s 'https://mee.bar/api/v1/profiles?kind=desktop&amp;platform=windows' | jq
+# List all platforms (Windows, macOS, Linux, Android, iOS)
+curl -s https://mee.bar/api/v1/platforms | jq
+
+# List profiles for one OS
+curl -s 'https://mee.bar/api/v1/profiles?platform=macos' | jq
 
 # Health check
 curl -s https://mee.bar/api/v1/health | jq</code></pre>
@@ -478,7 +518,9 @@ curl -s https://mee.bar/api/v1/health | jq</code></pre>
             <tbody>
               <tr><td><span class="pill get">GET</span></td><td><code>/api</code></td><td>API information and endpoint list</td></tr>
               <tr><td><span class="pill get">GET</span></td><td><code>/api/v1/health</code></td><td>Health check</td></tr>
-              <tr><td><span class="pill get">GET</span></td><td><code>/api/v1/profiles</code></td><td>Profile list; filters: <code>kind</code>, <code>platform</code>, <code>family</code></td></tr>
+              <tr><td><span class="pill get">GET</span></td><td><code>/api/v1/platforms</code></td><td>OS summary: profile counts, kinds, families, and example profiles (<code>?platform=</code> also supported)</td></tr>
+              <tr><td><span class="pill get">GET</span></td><td><code>/api/v1/platforms/:platform</code></td><td>Profiles for one OS: <code>windows</code>, <code>macos</code>, <code>linux</code>, <code>android</code>, <code>ios</code> (aliases accepted)</td></tr>
+              <tr><td><span class="pill get">GET</span></td><td><code>/api/v1/profiles</code></td><td>Profile list with <code>facets</code>; filters: <code>kind</code>, <code>platform</code>, <code>family</code></td></tr>
               <tr><td><span class="pill get">GET</span></td><td><code>/api/v1/profiles/:profile</code></td><td>Profile details (aliases supported)</td></tr>
               <tr><td><span class="pill get">GET</span></td><td><code>/api/v1/tls/:profile</code></td><td>Per-backend TLS impersonation targets (<code>?profile=</code> also supported)</td></tr>
               <tr><td><span class="pill get">GET</span> <span class="pill post">POST</span></td><td><code>/api/v1/properties/:profile</code></td><td>XSP / encoded / headers / gateway headers (also <code>/api/v2/properties/:profile</code>)</td></tr>
@@ -490,12 +532,49 @@ curl -s https://mee.bar/api/v1/health | jq</code></pre>
         </div>
       </section>
 
+      <section id="platforms">
+        <h2>Platforms &amp; OS</h2>
+        <p>Every major OS is covered: <strong>Windows</strong>, <strong>macOS</strong>, <strong>Linux</strong>, <strong>Android</strong>, and <strong>iOS</strong>. Browse profiles by OS below, or query the API with <code>/api/v1/profiles?platform=&lt;platform&gt;</code> and <code>/api/v1/platforms/:platform</code>. Platform filters accept aliases such as <code>mac</code>, <code>osx</code>, <code>darwin</code>, <code>win</code>, <code>iphone</code>, and <code>ipad</code>.</p>
+        <div class="os-tabs" id="os-tabs" role="tablist" aria-label="Operating system">
+          <button class="os-tab active" type="button" role="tab" aria-selected="true" data-platform="windows">Windows <span class="os-count">15</span></button>
+          <button class="os-tab" type="button" role="tab" aria-selected="false" data-platform="macos">macOS <span class="os-count">16</span></button>
+          <button class="os-tab" type="button" role="tab" aria-selected="false" data-platform="linux">Linux <span class="os-count">15</span></button>
+          <button class="os-tab" type="button" role="tab" aria-selected="false" data-platform="android">Android <span class="os-count">9</span></button>
+          <button class="os-tab" type="button" role="tab" aria-selected="false" data-platform="ios">iOS <span class="os-count">5</span></button>
+        </div>
+        <p id="os-note">Showing Windows profiles. API: <code>/api/v1/profiles?platform=windows</code></p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Profile</th><th>Kind</th><th>Family</th><th>Browser / client</th><th>Version</th></tr></thead>
+            <tbody id="os-profile-body">
+              <tr><td colspan="5">Loading profiles&hellip; You can also query <code>/api/v1/profiles?platform=windows</code> directly.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="code-block">
+          <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code># Profiles for one OS (aliases accepted)
+curl -s https://mee.bar/api/v1/platforms/macos | jq .platform
+
+# Filter profiles by platform, kind, and family
+curl -s 'https://mee.bar/api/v1/profiles?platform=linux&amp;kind=desktop' | jq .profiles[].id
+curl -s 'https://mee.bar/api/v1/profiles?platform=android&amp;family=chrome' | jq .profiles[].id
+
+# OS-specific identity examples
+curl -s https://mee.bar/api/v1/identity/chrome-macos | jq
+curl -s https://mee.bar/api/v1/identity/chrome-linux | jq
+curl -s https://mee.bar/api/v1/identity/chrome-android | jq
+curl -s https://mee.bar/api/v1/identity/safari-ios | jq</code></pre>
+        </div>
+        <p>Profile counts per OS: Windows 15, macOS 16, Linux 15, Android 9, iOS 5 (60 total). Unknown platform or family filters return <code>400 invalid_filter</code> with an <code>available</code> list.</p>
+      </section>
+
       <section id="profiles">
         <h2>Profiles</h2>
         <div class="card-grid">
-          <div class="card"><div class="num">60</div><div class="label">Total profiles</div><p>Browser, Desktop, Phoenix, and mobile app identities.</p></div>
+          <div class="card"><div class="num">60</div><div class="label">Total profiles</div><p>Browser, Desktop, Phoenix, and mobile app identities across 5 platforms.</p></div>
           <div class="card"><div class="num">30</div><div class="label">Web</div><p>Chrome, Firefox, Safari, Edge, Brave, Opera, Vivaldi, Chromium, Samsung Internet.</p></div>
-          <div class="card"><div class="num">24</div><div class="label">Desktop</div><p>Electron and Phoenix across stable, PTB, canary, and development channels.</p></div>
+          <div class="card"><div class="num">24</div><div class="label">Desktop</div><p>Electron and Phoenix across stable, PTB, canary, and development channels on Windows, macOS, and Linux.</p></div>
         </div>
         <p>Mobile app profiles include Discord Android variants, Discord iOS, and iPad. Profile IDs and aliases are accepted anywhere <code>:profile</code> is used.</p>
         <div class="table-wrap">
@@ -505,7 +584,9 @@ curl -s https://mee.bar/api/v1/health | jq</code></pre>
               <tr><td><code>iphone</code> / <code>ios</code></td><td><code>discord-ios</code></td><td>Discord iOS app</td></tr>
               <tr><td><code>android</code></td><td><code>discord-android</code></td><td>Discord Android app</td></tr>
               <tr><td><code>desktop-stable</code> / <code>standard-windows</code></td><td><code>discord-desktop-stable-windows</code></td><td>Electron stable on Windows</td></tr>
+              <tr><td><code>standard-macos</code> / <code>standard-linux</code></td><td><code>discord-desktop-stable-macos</code> / <code>-linux</code></td><td>Electron stable on macOS / Linux</td></tr>
               <tr><td><code>phoenix</code> / <code>phoenix-windows</code></td><td><code>discord-phoenix-stable-windows</code></td><td>Phoenix stable on Windows</td></tr>
+              <tr><td><code>phoenix-macos</code> / <code>phoenix-linux</code></td><td><code>discord-phoenix-stable-macos</code> / <code>-linux</code></td><td>Phoenix stable on macOS / Linux</td></tr>
               <tr><td><code>samsung</code></td><td><code>samsung-internet-android</code></td><td>Samsung Internet</td></tr>
             </tbody>
           </table>
@@ -626,11 +707,18 @@ response = session.request(
         <h2>Examples</h2>
         <div class="code-block">
           <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code># Identity for Discord Desktop (Electron stable, Windows)
+          <pre><code># Identity for Discord Desktop (Electron stable, Windows / macOS / Linux)
 curl -s https://mee.bar/api/v1/identity/desktop-stable | jq
+curl -s https://mee.bar/api/v1/identity/standard-macos | jq
+curl -s https://mee.bar/api/v1/identity/standard-linux | jq
 
 # Properties endpoint (cordapi-style alias)
 curl -s https://mee.bar/api/v2/properties/chrome-windows | jq
+curl -s https://mee.bar/api/v2/properties/chrome-macos | jq
+
+# Mobile app identities (Android / iOS)
+curl -s https://mee.bar/api/v1/identity/android | jq
+curl -s https://mee.bar/api/v1/identity/iphone | jq
 
 # Keep one coherent session across requests
 curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \\
@@ -777,6 +865,77 @@ curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \\
           .catch(function () {
             healthDot.classList.add('err');
             healthText.textContent = 'API unreachable';
+          });
+      }
+
+      var osTabs = Array.prototype.slice.call(document.querySelectorAll('.os-tab'));
+      var osBody = document.getElementById('os-profile-body');
+      var osNote = document.getElementById('os-note');
+      var platformLabels = { windows: 'Windows', macos: 'macOS', linux: 'Linux', android: 'Android', ios: 'iOS' };
+      var platformData = {};
+      var activePlatform = 'windows';
+
+      function escapeHtml(value) {
+        return String(value == null ? '' : value)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function renderPlatform(platform) {
+        activePlatform = platform;
+        osTabs.forEach(function (tab) {
+          var selected = tab.getAttribute('data-platform') === platform;
+          tab.classList.toggle('active', selected);
+          tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+        });
+        if (!osBody) return;
+        var entry = platformData[platform];
+        if (!entry || !entry.profiles.length) {
+          osBody.innerHTML = '<tr><td colspan="5">Profiles are loaded from <code>/api/v1/profiles</code>. Query <code>/api/v1/profiles?platform=' + escapeHtml(platform) + '</code> directly.</td></tr>';
+          if (osNote) osNote.textContent = 'API: /api/v1/profiles?platform=' + platform;
+          return;
+        }
+        osBody.innerHTML = entry.profiles.map(function (profile) {
+          var version = profile.client_version || profile.browser_version || '';
+          var client = profile.browser || profile.family;
+          return '<tr>' +
+            '<td><a href="/api/v1/identity/' + encodeURIComponent(profile.id) + '" target="_blank" rel="noreferrer"><code>' + escapeHtml(profile.id) + '</code></a></td>' +
+            '<td>' + escapeHtml(profile.kind) + '</td>' +
+            '<td>' + escapeHtml(profile.family) + '</td>' +
+            '<td>' + escapeHtml(client) + '</td>' +
+            '<td>' + escapeHtml(version) + '</td>' +
+            '</tr>';
+        }).join('');
+        if (osNote) {
+          osNote.textContent = 'Showing ' + entry.profiles.length + ' of ' + entry.total + ' profiles for ' + (platformLabels[platform] || platform) + '. API: /api/v1/profiles?platform=' + platform;
+        }
+      }
+
+      osTabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          renderPlatform(tab.getAttribute('data-platform'));
+        });
+      });
+
+      if (osTabs.length && osBody) {
+        fetch('/api/v1/profiles')
+          .then(function (response) { return response.ok ? response.json() : Promise.reject(); })
+          .then(function (data) {
+            var profiles = data.profiles || [];
+            var grouped = {};
+            profiles.forEach(function (profile) {
+              if (!grouped[profile.platform]) {
+                grouped[profile.platform] = { profiles: [], total: profiles.length };
+              }
+              grouped[profile.platform].profiles.push(profile);
+            });
+            platformData = grouped;
+            renderPlatform(activePlatform);
+          })
+          .catch(function () {
+            osBody.innerHTML = '<tr><td colspan="5">Could not load profiles from <code>/api/v1/profiles</code>. Try again or query the API directly.</td></tr>';
           });
       }
     })();

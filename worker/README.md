@@ -16,15 +16,18 @@ API base: `https://mee.bar/api`
   - Discord-token-dependent features such as `/auth/handoff` are intentionally not exposed by this Worker.
 - **Stateless**: each request generates an identity. To keep one coherent session across multiple requests, pass the returned `identity` fields (`client_launch_id`, `launch_signature`, `client_heartbeat_session_id`, `device_vendor_id`, etc.) back in the next request's query or body.
 - **Profile catalog**: the 60 profiles and aliases from the Python `discord_identity` package are exported to `src/profiles.js`.
+- **All major OSes**: profiles cover Windows (15), macOS (16), Linux (15), Android (9), and iOS (5) — 60 total. Platform filters accept aliases such as `mac`, `osx`, `darwin`, `win`, `iphone`, and `ipad`.
 
 ## Endpoints
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/` | Landing/documentation page |
+| `GET` | `/` | Landing/documentation page with per-OS profile browser |
 | `GET` | `/api` | API information and endpoint list |
 | `GET` | `/api/v1/health` | Health check |
-| `GET` | `/api/v1/profiles` | Profile list; filter with `?kind=web\|desktop\|mobile_app`, `?platform=windows`, `?family=chrome` |
+| `GET` | `/api/v1/platforms` | OS summary: counts, kinds, families, profiles, and example profile IDs (`?platform=` also supported) |
+| `GET` | `/api/v1/platforms/:platform` | Profiles for one OS: `windows`, `macos`, `linux`, `android`, `ios` (aliases accepted) |
+| `GET` | `/api/v1/profiles` | Profile list with `facets`; filter with `?kind=web\|desktop\|mobile_app`, `?platform=macos`, `?family=chrome` (unknown values return `400 invalid_filter`) |
 | `GET` | `/api/v1/profiles/:profile` | Profile details (aliases supported) |
 | `GET` | `/api/v1/tls/:profile` | Per-backend TLS impersonation targets (`?profile=` also supported) |
 | `GET` / `POST` | `/api/v1/properties/:profile` | `properties` / `encoded` / `headers` / `gateway_headers`, etc. (also `/api/v2/properties/:profile`) |
@@ -40,11 +43,26 @@ API base: `https://mee.bar/api`
 # Chrome Windows identity
 curl -s https://mee.bar/api/v1/identity/chrome-windows | jq
 
+# Identities for the other OSes
+curl -s https://mee.bar/api/v1/identity/chrome-macos | jq
+curl -s https://mee.bar/api/v1/identity/chrome-linux | jq
+curl -s https://mee.bar/api/v1/identity/chrome-android | jq
+curl -s https://mee.bar/api/v1/identity/safari-ios | jq
+
+# Platforms overview and per-OS profile list
+curl -s https://mee.bar/api/v1/platforms | jq
+curl -s https://mee.bar/api/v1/platforms/macos | jq .platform
+curl -s 'https://mee.bar/api/v1/profiles?platform=linux&kind=desktop' | jq .profiles[].id
+
 # Desktop properties (cordapi style)
 curl -s https://mee.bar/api/v1/properties/discord-desktop-stable-windows | jq
+curl -s https://mee.bar/api/v1/properties/discord-desktop-stable-macos | jq
 
 # Aliases and filters
 curl -s 'https://mee.bar/api/v1/profiles?kind=desktop&platform=windows' | jq
+curl -s https://mee.bar/api/v1/identity/standard-linux | jq
+curl -s https://mee.bar/api/v1/identity/android | jq
+curl -s https://mee.bar/api/v1/identity/iphone | jq
 
 # Keep the same session IDs across requests
 curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \

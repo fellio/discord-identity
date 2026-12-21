@@ -16,15 +16,18 @@ API ベース URL: `https://mee.bar/api`
   - `/auth/handoff` のように Discord token が必要な機能はこの Worker には置きません。
 - **ステートレス**: 1リクエストごとに identity を生成します。同じセッションを複数リクエストで使う場合は、レスポンスの `identity` フィールド（`client_launch_id`、`launch_signature`、`client_heartbeat_session_id`、`device_vendor_id` など）を次のリクエストの query / body に渡してください。
 - **profile カタログ**: Python 版 `discord_identity` の 60 profile と alias を `src/profiles.js` に export しています。
+- **主要 OS すべてに対応**: Windows 15、macOS 16、Linux 15、Android 9、iOS 5 の計 60 profile。platform フィルタは `mac`、`osx`、`darwin`、`win`、`iphone`、`ipad` などの alias を受け付けます。
 
 ## エンドポイント
 
 | Method | Path | 内容 |
 |---|---|---|
-| `GET` | `/` | ランディング/ドキュメントページ |
+| `GET` | `/` | ランディング/ドキュメントページ（OS 別 profile ブラウザ付き） |
 | `GET` | `/api` | API 情報とエンドポイント一覧 |
 | `GET` | `/api/v1/health` | ヘルスチェック |
-| `GET` | `/api/v1/profiles` | profile 一覧。`?kind=web\|desktop\|mobile_app`、`?platform=windows`、`?family=chrome` で絞り込み |
+| `GET` | `/api/v1/platforms` | OS 一覧: profile 数、kind、family、profile ID、サンプル（`?platform=` も可） |
+| `GET` | `/api/v1/platforms/:platform` | OS 別 profile 一覧: `windows`、`macos`、`linux`、`android`、`ios`（alias 可） |
+| `GET` | `/api/v1/profiles` | profile 一覧（`facets` 付き）。`?kind=web\|desktop\|mobile_app`、`?platform=macos`、`?family=chrome` で絞り込み（不正値は `400 invalid_filter`） |
 | `GET` | `/api/v1/profiles/:profile` | profile 詳細（alias 可） |
 | `GET` | `/api/v1/tls/:profile` | バックエンド別 TLS 偽装ターゲット（`?profile=` も可） |
 | `GET` / `POST` | `/api/v1/properties/:profile` | `properties` / `encoded` / `headers` / `gateway_headers` など（`/api/v2/properties/:profile` も同じ） |
@@ -40,11 +43,26 @@ API ベース URL: `https://mee.bar/api`
 # Chrome Windows の identity を取得
 curl -s https://mee.bar/api/v1/identity/chrome-windows | jq
 
+# 他 OS の identity
+curl -s https://mee.bar/api/v1/identity/chrome-macos | jq
+curl -s https://mee.bar/api/v1/identity/chrome-linux | jq
+curl -s https://mee.bar/api/v1/identity/chrome-android | jq
+curl -s https://mee.bar/api/v1/identity/safari-ios | jq
+
+# OS 一覧と OS 別 profile 一覧
+curl -s https://mee.bar/api/v1/platforms | jq
+curl -s https://mee.bar/api/v1/platforms/macos | jq .platform
+curl -s 'https://mee.bar/api/v1/profiles?platform=linux&kind=desktop' | jq .profiles[].id
+
 # Desktop の properties（cordapi 風）
 curl -s https://mee.bar/api/v1/properties/discord-desktop-stable-windows | jq
+curl -s https://mee.bar/api/v1/properties/discord-desktop-stable-macos | jq
 
 # alias とフィルタ
 curl -s 'https://mee.bar/api/v1/profiles?kind=desktop&platform=windows' | jq
+curl -s https://mee.bar/api/v1/identity/standard-linux | jq
+curl -s https://mee.bar/api/v1/identity/android | jq
+curl -s https://mee.bar/api/v1/identity/iphone | jq
 
 # セッション ID を固定して一貫した identity を再取得
 curl -s -X POST https://mee.bar/api/v1/identity/chrome-windows \

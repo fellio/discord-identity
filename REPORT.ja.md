@@ -102,7 +102,8 @@ handoff token は single-use で、作成元と同一 IP からのみ exchange �
   - `GET /` — ランディング/ドキュメントページ
   - `GET /api` — API 情報とエンドポイント一覧
   - `GET /api/v1/health`
-  - `GET /api/v1/profiles`
+  - `GET /api/v1/platforms` / `GET /api/v1/platforms/:platform`
+  - `GET /api/v1/profiles`（`facets` 付き。`?kind=`、`?platform=`、`?family=`、platform alias、不正フィルタは `400 invalid_filter`）
   - `GET /api/v1/profiles/:profile`
   - `GET|POST /api/v1/properties/:profile`（`/api/v2/properties/:profile` も同じ）
   - `GET|POST /api/v1/identity/:profile`
@@ -127,15 +128,16 @@ handoff token は single-use で、作成元と同一 IP からのみ exchange �
 | 対象 | コマンド | 結果 |
 |---|---|---|
 | Python | `python3 -m compileall -q .` + `python3 -m unittest discover -s tests -v` | **54 tests passed** |
-| Worker | `cd worker && npm test` | **87 tests passed** |
+| Worker | `cd worker && npm test` | **89 tests passed** |
 
-Worker の 87 テストの内訳:
+Worker の 89 テストの内訳:
 
 - 全 60 profile の Python パリティ（XSP、encoded、REST headers、Gateway headers、IDENTIFY、OP40/OP41、describe）
 - 全 60 profile の UA パース / `applyUserAgentToProfile` round-trip
 - 安定 profile の `profileFromUserAgent` 導出
 - Chrome 142 の client hints / TLS target 検証
 - API テスト（profiles、identity、properties、CORS、エラー、token/Cookie 拒否、任意 UA、XSP 上書き、XSP session fields 同期、XSP バリデーション）
+- プラットフォーム/OS テスト（`/api/v1/platforms`、`/api/v1/platforms/:platform`、alias、フィルタ検証、facets、OS 別サンプル、OS 別 identity/properties/tls、ランディングページの OS タブ）
 - QoS heartbeat の文字列 version 変換、`gatewayUrl(null)` の null 安全化
 
 ### 4.2 未認証 API 契約の実 API プローブ
@@ -593,3 +595,4 @@ Chrome 148 で取得したトークンを、Chrome 149 の identity で使う／
 - 2026-12-21: Chrome バージョン差の調査（Chrome 148 → 149）を追記。公開情報の調査、提供トークンによる Chrome 142→143/149、handoff で作成した Chrome 148→149、部分的な XSP/UA バージョン不一致の検証を実施し、すべて REST 200 / Gateway READY、exact identity も +10秒後まで 200。
 - 2026-12-21: 公開 API に TLS 偽装メタデータを追加（`/api/v1/tls/:profile` および identity / properties / profile 詳細レスポンスの `tls`）。バックエンド別ターゲットと推奨バックエンドを返す。Cloudflare Workers は自身の TLS fingerprint を変更できないため、ローカル Python の `create_tls_session()` 用ターゲットを提供する。
 - 2026-12-21: Chrome バージョン差マトリクスを `impit` TLS 偽装で再検証。REST 200、Gateway READY、exact identity は +10秒後も 200、T1〜T9 すべて生存。Chrome 148/149 は `impit` では `chrome142` に対応（`chrome146` なし）。急速な再 IDENTIFY で一時的な Gateway `op9` を観測したが再試行で解消。
+- 2026-12-21: 公開 API とランディングページに全 OS/プラットフォーム対応を追加。`/api/v1/platforms`、`/api/v1/platforms/:platform`（Windows 15、macOS 16、Linux 15、Android 9、iOS 5、計 60）、platform alias（`mac`/`osx`/`darwin`/`win`/`iphone`/`ipad`）、`/api/v1/profiles` の `facets` とフィルタ検証、`/api` の OS 別サンプル、`https://mee.bar/` の `Platforms & OS` セレクタと動的 OS 別 profile ブラウザを実装。Worker テストは 89 件。Worker version `4b2955aa-6cfa-466d-b315-706d19003301` をデプロイ。実 API 検証では全 60 profile × identity/properties/tls = 180 リクエスト失敗 0、全 platform エンドポイント/alias/フィルタ/エラーと Windows/macOS/Linux/Android/iOS の UA 導出が成功。ヘッドレス Chrome で 5 つの OS タブが正しい件数（15/16/15/9/5）を描画し、コンソールエラー 0 を確認。

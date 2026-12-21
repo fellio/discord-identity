@@ -276,7 +276,8 @@ HTTP レスポンスは gzip/deflate/zstd をデコードします。urllib 経�
   - `GET /` — ランディング/ドキュメントページ
   - `GET /api` — API 情報とエンドポイント一覧
   - `GET /api/v1/health`
-  - `GET /api/v1/profiles`（`?kind=web|desktop|mobile_app`、`?platform=windows`、`?family=chrome`）
+  - `GET /api/v1/platforms` / `GET /api/v1/platforms/:platform` — OS 一覧と OS 別 profile 一覧（`windows`、`macos`、`linux`、`android`、`ios`。`mac`/`osx`/`darwin`/`win`/`iphone`/`ipad` などの alias 可）
+  - `GET /api/v1/profiles`（`?kind=web|desktop|mobile_app`、`?platform=macos`、`?family=chrome`。`facets` を返し、不正なフィルタは `400 invalid_filter`）
   - `GET /api/v1/profiles/:profile`
   - `GET /api/v1/tls/:profile` — バックエンド別 TLS 偽装ターゲット
   - `GET|POST /api/v1/properties/:profile`（`/api/v2/properties/:profile` も同じ）
@@ -286,8 +287,8 @@ HTTP レスポンスは gzip/deflate/zstd をデコードします。urllib 経�
 - **任意 UA / XSP 対応**: `user_agent` を渡すと UA から profile を導出し、バージョン・client hints・TLS target を再計算します。`xsp` / `super_properties` / `xsp_b64` で XSP の任意フィールドを上書きできます（`properties` / `encoded` / headers / IDENTIFY に反映）。Brave / Vivaldi / Chromium など UA だけでは判別できないものは `profile` を明示します。
 - **token / Cookie は扱いません**: `Authorization` / `Cookie` はレスポンスに含めず、query/body の `token`、`authorization`、`cookie(s)`、`access_token`、`handoff_token` などは `400` で拒否します。handoff API は公開 Worker には置いていません。
 - ステートレスなので、同じセッションを継続する場合はレスポンスの `identity` フィールド（`client_launch_id`、`launch_signature`、`client_heartbeat_session_id`、`device_vendor_id`、`initialization_timestamp`）を次のリクエストに渡します。heartbeat の 30 分ローテーションは呼び出し側の責任です。
-- profile カタログは Python 版の 60 profile を `src/profiles.js` に export しています。カタログ変更後は `cd worker && npm run export` で再生成します。
-- 検証: `cd worker && npm test` で **88 tests**（全60 profile の Python パリティ + 全60 profile の UA round-trip + API/UA/XSP/TLS テスト）。
+- profile カタログは Python 版の 60 profile を `src/profiles.js` に export しています。カタログ変更後は `cd worker && npm run export` で再生成します。全 5 プラットフォーム（Windows 15、macOS 16、Linux 15、Android 9、iOS 5）に対応し、ランディングページには OS 別 profile ブラウザと OS 別サンプルがあります。
+- 検証: `cd worker && npm test` で **89 tests**（全60 profile の Python パリティ + 全60 profile の UA round-trip + API/platform/UA/XSP/TLS テスト）。
 - 詳細・レスポンス例・制限は `worker/README.ja.md`、検証の詳細レポートは [REPORT.ja.md](REPORT.ja.md) を参照してください。
 
 ## TLS 偽装バックエンド

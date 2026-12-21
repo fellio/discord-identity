@@ -276,7 +276,8 @@ A public, **API-key-free and Discord-token-free** identity/properties API is imp
   - `GET /` — landing/docs page
   - `GET /api` — API information and endpoint list
   - `GET /api/v1/health`
-  - `GET /api/v1/profiles` (`?kind=web|desktop|mobile_app`, `?platform=windows`, `?family=chrome`)
+  - `GET /api/v1/platforms` / `GET /api/v1/platforms/:platform` — OS summary and per-OS profile list (`windows`, `macos`, `linux`, `android`, `ios`; aliases such as `mac`/`osx`/`darwin`/`win`/`iphone`/`ipad` accepted)
+  - `GET /api/v1/profiles` (`?kind=web|desktop|mobile_app`, `?platform=macos`, `?family=chrome`; returns `facets`; invalid filter → `400 invalid_filter`)
   - `GET /api/v1/profiles/:profile`
   - `GET /api/v1/tls/:profile` — per-backend TLS impersonation targets
   - `GET|POST /api/v1/properties/:profile` (also `/api/v2/properties/:profile`)
@@ -286,8 +287,8 @@ A public, **API-key-free and Discord-token-free** identity/properties API is imp
 - **Custom UA / XSP:** pass `user_agent` to derive a matching profile and recompute version, client hints, and TLS target. `xsp` / `super_properties` / `xsp_b64` override arbitrary X-Super-Properties fields (reflected in `properties`, `encoded`, headers, and IDENTIFY). Use an explicit `profile` for Brave / Vivaldi / Chromium or other UA-ambiguous cases.
 - **Never handles tokens or cookies:** no `Authorization`/`Cookie` in responses; query/body fields `token`, `authorization`, `cookie(s)`, `access_token`, `handoff_token`, etc. are rejected with `400`. Handoff endpoints are intentionally not exposed on the public Worker.
 - Stateless: to keep one coherent session across calls, pass back `client_launch_id`, `launch_signature`, `client_heartbeat_session_id`, `device_vendor_id`, and `initialization_timestamp`. The caller is responsible for the 30-minute heartbeat rotation.
-- Profile catalog: the 60 Python profiles are exported to `src/profiles.js`; after catalog changes run `cd worker && npm run export`.
-- Verification: `cd worker && npm test` runs **88 tests** (all 60 profiles Python parity + all 60 UA round-trips + API/UA/XSP/TLS tests).
+- Profile catalog: the 60 Python profiles are exported to `src/profiles.js`; after catalog changes run `cd worker && npm run export`. All five platforms are covered (Windows 15, macOS 16, Linux 15, Android 9, iOS 5) and the landing page has a per-OS profile browser plus OS-specific examples.
+- Verification: `cd worker && npm test` runs **89 tests** (all 60 profiles Python parity + all 60 UA round-trips + API/platform/UA/XSP/TLS tests).
 - See `worker/README.md` for examples and limitations, and [REPORT.md](REPORT.md) for the detailed verification report.
 
 ## TLS impersonation backends
