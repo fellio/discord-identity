@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "discord-identity"
+version = "0.1.0"
+description = "Coherent Discord client identity/header generator for browser, desktop, and mobile token sources"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+tls = ["curl_cffi>=0.17"]
+
+[project.scripts]
+discord-identity = "discord_identity.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["discord_identity*"]

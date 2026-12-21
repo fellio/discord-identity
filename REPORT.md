@@ -1,0 +1,497 @@
+# Discord Identity / Handoff / Public API Verification Report
+
+- Date: 2026-12-21
+- Scope: `discord-identity` (Python library + Cloudflare Workers API)
+- Public API: `https://mee.bar`
+- Tokens used: only disposable verification tokens explicitly supplied for this verification
+- Note: This report contains no tokens, cookies, user IDs, or session IDs. The verification process did not store or log tokens.
+
+---
+
+## 1. Executive Summary
+
+1. Discord auth tokens are strongly bound to the **source client identity** (User-Agent, client hints, `X-Super-Properties`, TLS, cookies, Gateway IDENTIFY, etc.).
+2. The REST-only `/auth/handoff` → `/auth/handoff/exchange` flow was tested with a verification token obtained from Chrome 142 on Windows. The following was confirmed:
+   - Chrome 142 → Chrome 142 handoff succeeded.
+   - Chrome 142 → Discord Desktop (Electron stable) handoff succeeded.
+   - The exchanged Desktop token reached **Gateway READY**.
+   - Both Desktop and source tokens returned REST 200 at +20s and +40s.
+   - A target client session appeared in `/auth/sessions`.
+3. Chained handoff:
+   - `Chrome 142 → Desktop → Firefox → Edge → iPhone → Android`
+   - All five hops succeeded at create / exchange.
+   - Each new target token returned 200 from `/users/@me`.
+   - All six tokens returned REST 200 at +20s.
+   - Firefox / Edge / Discord iOS / Discord Android sessions appeared in `/auth/sessions`.
+4. Nine additional tokens, all obtained with the same Chrome 142 Windows UA, were tested:
+   - T1 was already `401` at the start of verification; T2–T9 (eight tokens) were alive.
+   - All eight accounts completed same-profile and 5-hop chained handoff.
+   - All final six tokens per account (source + Desktop / Firefox / Edge / iPhone / Android) returned REST 200.
+   - T2–T9 source tokens returned REST 200 and Gateway READY 8/8.
+   - T2 target Gateway: Desktop / Firefox / iPhone reached READY; Edge / Android returned `op9` (INVALID_SESSION) and need retesting.
+   - Continuous exchange requests hit `429` with `retry_after: 3595.758` seconds.
+5. The public API `https://mee.bar` is **API-key-free and Discord-token-free**, supports 60 profiles, and supports arbitrary UA / XSP overrides.
+   - Python parity tests passed for all 60 profiles.
+   - UA parse / round-trip tests passed for all 60 profiles.
+   - Token / cookie rejection, CORS, UA derivation, and XSP overrides are tested.
+6. Using a real token, API-generated Chrome 142 headers worked for `/users/@me`, `/auth/handoff`, and Desktop exchange. The 9-token verification also used API-generated headers for T2–T9 source checks and handoff creation.
+7. The earlier observation that "Chrome-origin handoff tokens expire" was not reproduced in this verification. The prior failures may have been caused by UA / client hints / XSP / TLS mismatches. However, verification covered eight accounts over a limited time window and is not a universal guarantee.
+
+---
+
+## 2. Background and Problem Statement
+
+### 2.1 Token Binding to Client Identity
+
+Reports from December 2026, centered on `dolfies/discord.py-self#954`, describe the following behavior:
+
+- Using a token with a client identity different from its source (Chrome / Brave / Firefox / Desktop, etc.) causes `401` or Gateway `4004` within a short time.
+- The original browser / app session may also be logged out.
+- Relevant fields include `Sec-CH-UA`, `X-Super-Properties`, cookies, `launch_signature`, `client_heartbeat_session_id`, `client_app_state`, `client_build_number`, and TLS fingerprint, not just the UA.
+
+This project aims to generate a coherent identity matching the token source.
+
+### 2.2 How Handoff Works
+
+Discord authentication handoff is a two-step REST flow for moving an authenticated state to another client.
+
+1. `POST /api/v9/auth/handoff`
+   - Auth: source client `Authorization` required
+   - Body: `{"key": "<UUID>"}`
+   - Response: `{"handoff_token": "..."}`
+2. `POST /api/v9/auth/handoff/exchange`
+   - Auth: none (do not send `Authorization`)
+   - Header: `Content-Type: application/json` required
+   - Body: `{"key": "...", "handoff_token": "..."}`
+   - Response: `{"token": "...", "user": {...}}`
+
+Handoff tokens are single-use and can only be exchanged from the same IP that created them (Discord Userdoccers).
+
+---
+
+## 3. Implementation Overview
+
+### 3.1 Python Library (`discord_identity/`)
+
+- Catalog of 60 profiles (web / desktop / mobile app)
+- `Identity` coherently generates REST headers, XSP, Gateway upgrade headers, IDENTIFY, OP40/OP41, and science payloads.
+- `handoff.py` implements REST-only `/auth/handoff` / `/auth/handoff/exchange`:
+  - Create with the source identity.
+  - Exchange with the target identity.
+  - Merge exchange response `Set-Cookie` into target `Identity.cookies`.
+  - Redact tokens / handoff tokens in repr and CLI output.
+  - Retry 429 / 5xx using `retry_after`.
+  - Fall back to urllib when curl_cffi is unavailable.
+- `get_profile()` overrides for web / desktop / mobile UA and version now recompute client hints, `tls_impersonate`, `client_version`, etc. (previously stale profile values remained — a latent bug).
+- CLI: `handoff create|exchange|flow` (live execution requires `--confirm-live`).
+
+### 3.2 Public API (`worker/`, `https://mee.bar`)
+
+- No API key, no Discord token.
+- Response fields:
+  - `properties`: X-Super-Properties object
+  - `encoded`: base64 XSP
+  - `headers`: REST headers (no `Authorization` / `Cookie`)
+  - `gateway`: URL, upgrade headers, IDENTIFY without token, OP40/OP41
+  - `profile`: effective profile description
+  - `metadata`: token-free / override state
+- Main endpoints:
+  - `GET /`
+  - `GET /v1/health`
+  - `GET /v1/profiles`
+  - `GET /v1/profiles/:profile`
+  - `GET|POST /v1/properties/:profile` (also `/api/v2/properties/:profile`)
+  - `GET|POST /v1/identity/:profile`
+  - `GET|POST /v1/identity` (`?profile=` / body `profile`)
+- Arbitrary UA / XSP support:
+  - Passing `user_agent` derives a profile from the UA and recomputes version, client hints, and `tls_impersonate`.
+  - Supported UAs: Chrome / Edge / Opera / Samsung Internet / Firefox / Safari / Chrome iOS / Firefox iOS / Discord Desktop (Electron) / Phoenix / Discord Android / iOS apps.
+  - `xsp` / `super_properties` / `xsp_b64` override arbitrary XSP fields.
+  - Overrides are reflected in `properties`, `encoded`, headers, and IDENTIFY.
+  - `xsp.browser_user_agent` is also used for UA derivation when `user_agent` is omitted.
+- Token / cookie handling:
+  - Responses never include `Authorization` / `Cookie`.
+  - Query / body fields such as `token`, `authorization`, `cookie(s)`, `access_token`, and `handoff_token` are rejected with `400`.
+  - `/auth/handoff` is not exposed by the public Worker.
+
+---
+
+## 4. Verification Methods and Results
+
+### 4.1 Automated Tests
+
+| Target | Command | Result |
+|---|---|---|
+| Python | `python3 -m compileall -q .` + `python3 -m unittest discover -s tests -v` | **39 tests passed** |
+| Worker | `cd worker && npm test` | **87 tests passed** |
+
+Breakdown of the 87 Worker tests:
+
+- Python parity for all 60 profiles (XSP, encoded, REST headers, Gateway headers, IDENTIFY, OP40/OP41, describe)
+- UA parse / `applyUserAgentToProfile` round-trip for all 60 profiles
+- `profileFromUserAgent` derivation for unambiguous stable profiles
+- Chrome 142 client hints / TLS target verification
+- API tests (profiles, identity, properties, CORS, errors, token/cookie rejection, arbitrary UA, XSP overrides, XSP session field sync, XSP validation)
+- QoS heartbeat string version conversion and `gatewayUrl(null)` null safety
+
+### 4.2 Unauthenticated API Contract Probes
+
+Probed Discord's unauthenticated endpoints without a token.
+
+| Request | Result |
+|---|---|
+| `POST /api/v9/auth/handoff/exchange` with invalid `handoff_token` | `400` / code `50035` / `handoff_token: TOKEN_INVALID` |
+| Missing `key` | `400` / `BASE_TYPE_REQUIRED` |
+| Missing `handoff_token` | `400` / `BASE_TYPE_REQUIRED` |
+| Missing `Content-Type: application/json` | `400` / `CONTENT_TYPE_INVALID` |
+| Invalid `Authorization` on exchange | Body validation proceeds; `Authorization` is ignored |
+| Create unauthenticated or with invalid `Authorization` | `401` / code `0` |
+| Create with cookies only | `401` / code `0` |
+| Exchange response | Sets `__dcfduid` / `__sdcfduid` (and sometimes `_cfuvid`) `Set-Cookie` even on errors |
+
+`/login/handoff?handoff_token=...&handoff_key=...` returns SPA HTML. The exchange call site was not found in the loaded public JS chunks (only endpoint definitions in `web.js`).
+
+### 4.3 Real-Token Handoff Verification (Chrome 142 Windows)
+
+Identity used:
+
+- UA: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36`
+- `Sec-CH-UA`: `"Chromium";v="142", "Google Chrome";v="142", "Not_A Brand";v="99"`
+- `tls_impersonate`: `chrome142`
+- XSP: `browser_version=142.0.0.0`, `client_build_number=698700`, locale `en-US`, timezone from runtime environment (Asia/Dubai)
+
+| Step | Result |
+|---|---|
+| Source `/users/@me` | `200` |
+| Chrome 142 → Chrome 142: `/auth/handoff` create | Success (handoff_token 61 chars) |
+| Chrome 142 → Chrome 142: exchange | Success (new token 72 chars) |
+| Exchanged token `/users/@me` | `200` |
+| Source token `/users/@me` | `200` |
+| Chrome 142 → Desktop (`discord-desktop-stable-windows`): create | Success |
+| Chrome 142 → Desktop: exchange | Success |
+| Desktop token `/users/@me` | `200` |
+| Desktop token Gateway | HELLO op10 (heartbeat 41250) → IDENTIFY → **READY** (user / analytics_token / session fields present) |
+| At +20s / +40s | Desktop token `200`, source token `200` |
+| `/auth/sessions` | `Discord Client` session added |
+
+### 4.4 Chained Handoff Verification
+
+Executed `Chrome 142 → Desktop → Firefox → Edge → iPhone → Android`, using each hop's new token as the next source token.
+
+| Hop | Create | Exchange | New token `/users/@me` | Notes |
+|---|---|---|---|---|
+| Chrome 142 → Desktop | Success | Success | `200` | `discord-desktop-stable-windows` |
+| Desktop → Firefox | Success | Success | `200` | `firefox-windows` |
+| Firefox → Edge | Success | Success | `200` | `edge-windows` |
+| Edge → iPhone | Success | Success | `200` | `discord-ios` |
+| iPhone → Android | Success | Success | `200` | `discord-android` |
+
+Additional checks:
+
+- All six tokens (Chrome 142 / Desktop / Firefox / Edge / iPhone / Android) returned `200` from `/users/@me` at chain completion and **+20s**.
+- `/auth/sessions` showed:
+  - Windows `Discord Client`
+  - Windows `Firefox`
+  - Windows `Edge`
+  - `Discord iOS`
+  - `Discord Android`
+  - Existing Chrome sessions remained.
+- In the single-token test, Gateway READY was verified only for the Desktop hop. See section 4.5 for the 9-token Gateway results.
+
+### 4.5 Nine-Token Additional Verification (Chrome 142 UA)
+
+Nine additional tokens (T1–T9, all obtained with the same Chrome 142 Windows UA) were tested.
+
+#### 4.5.1 Source Token Health
+
+| Token | Source `/users/@me` | Notes |
+|---|---|---|
+| T1 | `401` | Already invalid at start; excluded from further tests |
+| T2 | `200` | Chained handoff performed |
+| T3 | `200` | Same |
+| T4 | `200` | Same |
+| T5 | `200` | Same |
+| T6 | `200` | Same |
+| T7 | `200` | Same |
+| T8 | `200` | Same |
+| T9 | `200` | Same |
+
+- T2–T9 were eight distinct accounts (user IDs not disclosed).
+- Source checks used headers generated by `https://mee.bar/v1/identity` from the Chrome 142 `user_agent`.
+
+#### 4.5.2 Chained Handoff Across Eight Accounts
+
+For each of T2–T9, ran `Chrome 142 → Desktop → Firefox → Edge → iPhone → Android`.
+
+| Token | Source | Chrome→Desktop | Desktop→Firefox | Firefox→Edge | Edge→iPhone | iPhone→Android | Final 6 tokens REST |
+|---|---|---|---|---|---|---|---|
+| T2 | 200 | 200 | 200 | 200 | 200 | 200 | All 200 |
+| T3 | 200 | 200 | 200 | 200 | 200 | 200 | All 200 |
+| T4 | 200 | 200 | 200 | 200 | 200 | 200 | All 200 |
+| T5 | 200 | 200 | 200 | 200 | 200 | 200 | All 200 |
+| T6 | 200 | 200 | 200 | 200 | 200 | 200 | All 200 |
+| T7 | 200 | 200 | 200 | 200 | 200 | 200 | All 200 |
+| T8 | 200 | 200 | 200 | 200 | 200 | 200 | All 200 |
+| T9 | 200 | 200 | 200 | 200 | 200 | 200 | All 200 |
+
+- Each cell is the `/users/@me` result using the new token after exchange.
+- All 40 hops across eight accounts succeeded at create / exchange, and each new token returned `200`.
+- Each account's final six tokens (source + five targets) returned `200` immediately after verification.
+- T2 also succeeded at same-profile `Chrome 142 → Chrome 142` (target REST 200).
+
+#### 4.5.3 Gateway READY
+
+- **Source tokens T2–T9**: Gateway READY 8/8 (HELLO op10 → IDENTIFY → READY with user / analytics_token / session_id).
+- **T2 chain targets** (REST `/users/@me` was 200 for all targets immediately before Gateway):
+
+| Target | Gateway READY | Notes |
+|---|---|---|
+| Desktop | Success | READY received |
+| Firefox | Success | READY received |
+| Edge | Failed | `op9` (INVALID_SESSION, `d: false`) |
+| iPhone | Success | READY received |
+| Android | Failed | `op9` (INVALID_SESSION, `d: false`) |
+
+- Edge / Android returned REST `200` immediately before the Gateway test but Gateway returned `op9`. The cause is unresolved; retesting after the rate limit resets is required.
+
+#### 4.5.4 Error Cases
+
+- **Wrong key**: `400` / code `50035` / `Invalid Form Body`.
+- **Correct key after wrong key**: Exchange succeeded (target REST 200). A wrong key does not consume the handoff token.
+- **Handoff token reuse**: First exchange succeeded and target REST was 200. The second exchange hit rate limiting (`429`), so `400 TOKEN_INVALID` could not be confirmed.
+- **Source token after error tests**: `200`.
+
+#### 4.5.5 Rate Limit
+
+- Near the end of the 9-token verification, `/auth/handoff/exchange` returned `429` with `retry_after: 3595.758` seconds (about one hour).
+- Tools performing many handoffs quickly must account for this rate limit, serialize requests, wait, and resume.
+- After hitting the limit, handoff creation was stopped; only read-only REST / Gateway checks on existing source tokens continued.
+
+#### 4.5.6 Additional Stability Checks
+
+- T2–T9 source tokens remained REST 200 after chained verification and additional Gateway checks.
+- T2–T9 source tokens reached Gateway READY 8/8.
+- Full +20s / +60s stability for all chained target tokens was not collected due to the rate limit and the verification script's session lifetime. The single-token test confirmed Desktop / source at +40s and all six chain tokens at +20s.
+
+### 4.6 Public API Real-Token Verification
+
+Applied Chrome 142 headers generated by `https://mee.bar` to a real token.
+
+| Check | Result |
+|---|---|
+| `POST /v1/identity` with Chrome 142 `user_agent` | `200`, profile `chrome-windows`, `browser_version=142.0.0.0`, `tls_impersonate=chrome142`, `Sec-CH-UA` 142, `profile_source=user_agent` |
+| Response `Authorization` / `Cookie` | Not included |
+| `gateway.identify.d.token` | Not included |
+| `POST /v1/identity/chrome-windows` with `xsp` override | `200`, reflected in `properties` / `encoded` / IDENTIFY, `xsp_overridden=true` |
+| API headers + real token `/users/@me` | `200` |
+| API headers + real token `/auth/handoff` create | `200` |
+| Exchange with Desktop identity | Success |
+| Desktop token `/users/@me` | `200` |
+| Source token `/users/@me` after verification | `200` |
+
+### 4.7 Public API Token / Cookie Rejection
+
+Verified on `https://mee.bar`:
+
+- `?token=...` / `?authorization=...` / `?cookies=...` / `?access_token=...` → `400` / `tokens_not_accepted`
+- POST body `handoff_token`, etc. → `400` / `tokens_not_accepted`
+- Error responses do not echo submitted values
+- Sending an `Authorization` header to the API does not forward it in the response
+- CORS preflight → `204`
+
+### 4.8 Operational Observation (Cloudflare Edge)
+
+During verification, requests to `https://mee.bar` using the **default Python urllib User-Agent** (`Python-urllib/3.14`) returned `403` (`error code: 1010`) from Cloudflare edge.
+
+- `curl`, Python `requests`, and custom User-Agents returned `200`.
+- Some `curl_cffi` TLS impersonation targets saw connection resets (retries succeeded).
+- This is caused by Cloudflare zone bot / browser integrity checks, not the Worker. If the public API is to be widely used from Python clients, zone settings should be reviewed.
+
+### 4.9 Live Arbitrary UA / XSP API Verification
+
+Ran **981 live API checks** against `https://mee.bar` for arbitrary UA / XSP support, with **0 failures**.
+
+| Check | Result |
+|---|---|
+| All 60 profiles with `profile` + `user_agent` | 60/60 success; verified profile / UA / XSP / encoded / headers / IDENTIFY consistency and absence of `Authorization` / `Cookie` / `token` |
+| Unambiguous stable profiles with `user_agent` only | 27/27 success (profile derivation, `metadata.profile_source=user_agent`) |
+| 10 custom UA cases | 10/10 success (Chrome 142 / Chrome 143 macOS / Edge 142 / Firefox 161 / Safari 27 / Chrome Android 145 / Desktop custom / Phoenix custom / Android custom / iOS custom) |
+| XSP overrides | Verified arbitrary fields, `browser_version`, session fields (launch ID / signature / heartbeat / app_state / locale / device_vendor_id) sync, `xsp_b64`, headers / IDENTIFY / OP41 reflection |
+| Rejection / errors | `token` / `cookie(s)` query/body rejected with 400 (values not echoed), unknown UA 400, profile mismatch 400 |
+
+### 4.10 Latent Bug Fixes
+
+| Area | Fix |
+|---|---|
+| Python `get_profile()` | Recompute client hints and `tls_impersonate` when web profile `browser_version` / `browser_major` / `user_agent` overrides are used. Also update `client_version` / `client_build_number` / hints / TLS for desktop / mobile UA overrides. |
+| Worker `Identity` | When `xsp` overrides `client_launch_id` / `launch_signature` / `client_heartbeat_session_id` / `client_app_state` / `system_locale` / `device_vendor_id`, sync them into the `identity` object, headers, and OP41. |
+| Worker validation | Reject non-string `xsp.browser_user_agent` with 400. Measure POST body size in bytes. |
+| Worker `Identity` | Convert string QoS heartbeat `version` to a number. Null-safe `gatewayUrl(null)`. Fall back to default on invalid `heartbeat_ttl`. |
+| Worker docs | Split `worker/README.md` (English) and `worker/README.ja.md` (Japanese). |
+
+---
+
+## 5. Discussion
+
+### 5.1 Why Handoff Succeeded
+
+In this verification, the source client's UA / client hints / XSP / TLS target matched, and the target client also used a coherent identity for exchange. Earlier failures may have been caused by identity mismatches, such as using Chrome 160 UA / hints for a Chrome 142 token.
+
+### 5.2 Target Session Handling
+
+The appearance of Firefox / Edge / Discord iOS / Discord Android sessions in `/auth/sessions` suggests that the exchanged token is treated as a new session usable with the target client identity. The source token did not expire within the verification scope.
+
+### 5.3 API Arbitrary UA / XSP Support
+
+- The UA parser handles all 60 catalog profile UAs, and `applyUserAgentToProfile` round-trips each profile exactly.
+- Versions outside the catalog (such as Chrome 142) recompute version / hints / TLS target from the UA.
+- Arbitrary XSP field overrides are consistently reflected in `encoded` / headers / IDENTIFY.
+- Brave / Vivaldi / Chromium cannot be distinguished from the UA alone; an explicit `profile` is required.
+- Desktop release channels, iPad OS version, and similar UA-invisible data require an explicit `profile`.
+- Live API verification executed 981 checks (60 explicit profiles, 27 derived, 10 custom UAs, XSP overrides, rejection/errors) with 0 failures.
+- Python `get_profile()` now recomputes hints / TLS for web / desktop / mobile UA and version overrides, but full UA-to-profile derivation is only in the Worker API.
+
+### 5.4 Security and Operations
+
+- The public API never accepts tokens or cookies.
+- Handoff remains limited to the local CLI / Python API and is not exposed by the public Worker.
+- Cloudflare edge bot checks return 403 for some clients; guidance to use `requests` / `curl` / custom User-Agents is needed for API users.
+- Verification requires disposable accounts and explicit approval. Discord ToS / account suspension risk remains.
+
+---
+
+## 6. Limitations and Unverified Items
+
+1. **Account count**: 9 tokens (8 live accounts; T1 was already 401), all obtained with Chrome 142 Windows UA.
+2. **Time range**: single token up to +40s (Desktop); 9-token verification checked REST immediately after chains and source token REST / Gateway afterwards. Full +20s / +60s target-token stability was not collected for all accounts.
+3. **Gateway**: T2–T9 source tokens were 8/8 READY. Target Gateway was tested only on T2: Desktop / Firefox / iPhone READY; Edge / Android `op9` (INVALID_SESSION). Cause unresolved.
+4. **Other clients**: real tokens were Chrome 142 only. No real-token verification for other browsers / versions / Desktop channels / Phoenix.
+5. **Error cases**: wrong key returns 400 and the correct key can still exchange. Handoff token reuse 400 was not confirmed due to rate limiting. IP mismatch and expiry remain untested.
+6. **Rate limit**: `/auth/handoff/exchange` returned `429` with `retry_after: 3595.758` seconds. Large verification runs must be split over time.
+7. **API UA parser**: covers catalog formats. Unknown UAs can only be string-overridden with `profile`. Brave / Vivaldi / Chromium require explicit profile.
+8. **Python UA support**: `get_profile()` recomputes hints / TLS for overrides, but profile derivation from UA exists only in the Worker API.
+9. **Public API edge settings**: Python urllib default UA returns Cloudflare 403 (`error code: 1010`).
+
+---
+
+## 7. Remaining Work and Retest Plan
+
+### 7.1 High Priority
+
+1. **Determine the cause of Edge / Android Gateway `op9`**
+   - After the rate limit resets, retest Edge / Android Gateway READY individually with fresh handoff tokens.
+   - Candidates: TLS impersonation target (Edge = chrome154, Android = chrome131_android), client hints, `release_channel: googleRelease`, IDENTIFY `compress`, and UA / TLS combinations.
+2. **Confirm handoff token reuse returns 400**
+   - After the rate limit resets, exchange twice and confirm `400 / TOKEN_INVALID`.
+3. **+20s / +60s stability for chained target tokens**
+   - Recheck all 48 tokens (source + five targets across eight accounts) after delays.
+
+### 7.2 Medium Priority
+
+4. **Other UA / version verification**
+   - Real tokens for Chrome versions other than 142, Edge, Firefox, Safari, Desktop channels, Phoenix, Android / iOS.
+   - Verify headers generated by `mee.bar` `user_agent` / `xsp` modes with real tokens.
+5. **Error cases**
+   - IP mismatch (proxy), expired handoff token, invalid key format, invalid Content-Type.
+6. **Other Gateway hops**
+   - Gateway READY for Firefox / Edge / iPhone / Android across multiple accounts.
+7. **Exact rate-limit scope**
+   - Per-account vs per-IP, `/auth/handoff` vs `/auth/handoff/exchange`, exact reset conditions.
+
+---
+
+## 8. API Usage Examples
+
+```bash
+# List profiles
+curl -s https://mee.bar/v1/profiles | jq
+
+# Chrome Windows identity
+curl -s https://mee.bar/v1/identity/chrome-windows | jq
+
+# Derive profile from an arbitrary UA (Chrome 142)
+curl -s -X POST https://mee.bar/v1/identity \
+  -H 'content-type: application/json' \
+  -d '{
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+  }' | jq
+
+# XSP override
+curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
+  -H 'content-type: application/json' \
+  -d '{"xsp": {"custom_field": "value"}}' | jq
+
+# Keep session IDs consistent
+curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
+  -H 'content-type: application/json' \
+  -d '{
+    "locale": "ja",
+    "timezone": "Asia/Tokyo",
+    "app_state": "focused",
+    "launch_id": "00000000-0000-4000-8000-000000000001",
+    "launch_signature": "00000000-0000-4000-8000-000000000002",
+    "heartbeat_session_id": "00000000-0000-4000-8000-000000000003"
+  }' | jq
+```
+
+Returned `headers` and `gateway.identify` do not include `Authorization` / `token`. Add them locally if needed.
+
+---
+
+## 9. Security / Ethics
+
+- No tokens, cookies, user IDs, or session IDs are stored in this report or repository.
+- Verification was performed only with tokens explicitly supplied for this verification.
+- The public API does not accept Discord tokens or cookies.
+- Handoff is limited to the local CLI / Python API and is not implemented in the public Worker.
+- Selfbots, automation, and token transfer carry account-suspension risk under Discord ToS. Use disposable accounts for verification.
+
+---
+
+## Appendix A: Main API Response Fields
+
+| Field | Description |
+|---|---|
+| `profile` | Effective profile description (after UA derivation) |
+| `identity` | locale, timezone, app_state, launch ID, launch signature, heartbeat session ID, device vendor ID, installation ID, fingerprint, initialization timestamp |
+| `properties` | X-Super-Properties object (after XSP overrides) |
+| `encoded` | Base64-encoded XSP |
+| `headers` | REST headers (no `Authorization` / `Cookie`) |
+| `gateway.url` | Gateway URL |
+| `gateway.headers` | Gateway upgrade headers |
+| `gateway.identify` | IDENTIFY payload (no `d.token`) |
+| `gateway.qos_heartbeat` | OP40 QoS heartbeat payload |
+| `gateway.time_spent` | OP41 time-spent payload |
+| `tls_impersonate` | TLS impersonation target |
+| `metadata` | token-free state, profile_source, override state |
+
+## Appendix B: Main Error Codes
+
+| Status | Error | Meaning |
+|---|---|---|
+| 400 | `tokens_not_accepted` | Token / cookie fields were supplied |
+| 400 | `profile_required` | Neither profile nor user_agent was supplied |
+| 400 | `invalid_option` | Invalid option / XSP |
+| 400 | `invalid_json` | POST body is not JSON |
+| 400 | `USER_AGENT_MISMATCH` | profile and user_agent do not match |
+| 400 | `UNSUPPORTED_USER_AGENT` | Could not derive a profile from UA |
+| 404 | `PROFILE_NOT_FOUND` | Unknown profile |
+| 405 | `method_not_allowed` | Unsupported method |
+| 413 | `body_too_large` | POST body too large |
+
+## Appendix C: Profile Categories
+
+| Kind | Count | Examples |
+|---|---:|---|
+| web | 30 | chrome-windows, brave-windows, edge-windows, firefox-windows, safari-macos, safari-ios, samsung-internet-android, chrome-ios, firefox-ios |
+| desktop | 24 | discord-desktop-{stable,ptb,canary,development}-{windows,macos,linux}, discord-phoenix-* |
+| mobile_app | 6 | discord-android, discord-android-beta, discord-android-canary, discord-android-samsung, discord-ios, discord-ipad |
+| Total | 60 | |
+
+---
+
+## Change Log
+
+- 2026-12-21: Initial version. Documented unauthenticated API contract, Chrome 142 real-token handoff, chained handoff, API arbitrary UA / XSP support, and test results.
+- 2026-12-21: Added 9-token verification. T1 401; T2–T9 eight accounts completed same-profile / 5-hop chained handoff; source Gateway READY 8/8; T2 target Gateway Edge / Android op9; wrong key and rate limit (retry_after 3595.758s).
+- 2026-12-21: Added live arbitrary UA / XSP API verification (981 checks, 0 failures), latent bug fixes (Python `get_profile` overrides, Worker XSP sync / validation / QoS / gatewayUrl guards), and test counts (Python 39 / Worker 87).

@@ -1,0 +1,497 @@
+# Discord Identity / Handoff / Public API 検証レポート
+
+- 作成日: 2026-12-21
+- 対象: `discord-identity`（Python ライブラリ + Cloudflare Workers API）
+- 公開 API: `https://mee.bar`
+- 検証に使ったトークン: この検証のために明示的に提供された使い捨て検証用トークンのみ
+- 注意: 本レポートにトークン、Cookie、ユーザー ID、セッション ID は記載していません。検証プロセスでもトークンの保存・ログ出力は行っていません。
+
+---
+
+## 1. エグゼクティブサマリー
+
+1. Discord の認証トークンは、**発行元クライアントの identity**（User-Agent、client hints、`X-Super-Properties`、TLS、Cookie、Gateway IDENTIFY など）に強く結び付いています。
+2. REST のみの `/auth/handoff` → `/auth/handoff/exchange` を、Chrome 142 Windows で取得された検証用トークンに対して実行し、以下を確認しました。
+   - Chrome 142 → Chrome 142 の handoff 成功
+   - Chrome 142 → Discord Desktop（Electron stable）の handoff 成功
+   - 交換後の Desktop トークンで **Gateway READY** まで成功
+   - 交換後 20 秒 / 40 秒時点で Desktop / source 双方の REST が 200
+   - `/auth/sessions` にターゲットクライアントのセッションが追加
+3. さらに連鎖 handoff:
+   - `Chrome 142 → Desktop → Firefox → Edge → iPhone → Android`
+   - 全 5 ホップで create / exchange が成功
+   - 各ターゲットの新トークンで `/users/@me` が 200
+   - 6 つのトークンすべてが +20 秒時点で REST 200
+   - `/auth/sessions` に Firefox / Edge / Discord iOS / Discord Android のセッションが追加
+4. 追加で、すべて Chrome 142 Windows UA で取得された 9 トークンを検証しました。
+   - T1 は検証開始時点で `401`（既に無効）。残り T2〜T9 の 8 トークンは生存。
+   - T2〜T9 の 8 アカウントすべてで same-profile handoff および 5 ホップ連鎖 handoff が成功。
+   - 各アカウントの最終 6 トークン（source + Desktop / Firefox / Edge / iPhone / Android）すべてが REST 200。
+   - T2〜T9 の source token は REST 200 かつ Gateway READY 8/8。
+   - T2 の連鎖先 Gateway は Desktop / Firefox / iPhone が READY、Edge / Android は `op9`（INVALID_SESSION）で要再検証。
+   - handoff exchange の連続実行で `429` / `retry_after: 3595.758` 秒のレート制限に到達。
+5. 公開 API `https://mee.bar` は **API キー不要・Discord token 不要**で、60 profile と任意 UA / 任意 XSP 上書きに対応しています。
+   - 全 60 profile の Python パリティテスト成功
+   - 全 60 profile の UA パース / round-trip テスト成功
+   - API の token / Cookie 拒否、CORS、UA 導出、XSP 上書きをテスト済み
+6. 実トークンを使い、API が生成した Chrome 142 headers で `/users/@me`、`/auth/handoff`、Desktop への exchange まで成功しました。9 トークン検証でも、T2〜T9 の source 確認と handoff create に API 生成 headers を使用しました。
+7. 以前の「Chrome 由来 handoff token は失効する」という観測は、少なくとも今回の検証では再現しませんでした。当時は UA / client hints / XSP / TLS の不一致が原因だった可能性があります。ただし検証は 8 アカウント・限定的な時間範囲であり、普遍的な保証ではありません。
+
+---
+
+## 2. 背景と問題設定
+
+### 2.1 トークンとクライアント identity の結び付き
+
+`dolfies/discord.py-self#954` を中心とする 2026 年 12 月の報告では、次のような挙動が確認されています。
+
+- Chrome / Brave / Firefox / Desktop など、発行元と異なるクライアント identity でトークンを使うと、短時間で `401` や Gateway `4004` になる。
+- 元のブラウザ / アプリのセッションまでログアウトすることがある。
+- UA だけでなく、`Sec-CH-UA`、`X-Super-Properties`、Cookie、`launch_signature`、`client_heartbeat_session_id`、`client_app_state`、`client_build_number`、TLS 指紋などが関係する。
+
+本プロジェクトは、トークンの発行元に一致する identity を一貫して生成することを目的としています。
+
+### 2.2 handoff の仕組み
+
+Discord の authentication handoff は、認証状態を別クライアントへ移すための 2 段階の REST フローです。
+
+1. `POST /api/v9/auth/handoff`
+   - 認証: 元クライアントの `Authorization` 必須
+   - body: `{"key": "<UUID>"}`
+   - 応答: `{"handoff_token": "..."}`
+2. `POST /api/v9/auth/handoff/exchange`
+   - 認証: 不要（`Authorization` を送らない）
+   - header: `Content-Type: application/json` 必須
+   - body: `{"key": "...", "handoff_token": "..."}`
+   - 応答: `{"token": "...", "user": {...}}`
+
+handoff token は single-use で、作成元と同一 IP からのみ exchange 可能とされています（Discord Userdoccers）。
+
+---
+
+## 3. 実装概要
+
+### 3.1 Python ライブラリ（`discord_identity/`）
+
+- 60 profile のカタログ（web / desktop / mobile app）
+- `Identity` が REST headers、XSP、Gateway upgrade headers、IDENTIFY、OP40/OP41、science を一貫生成
+- `handoff.py` が REST-only `/auth/handoff` / `/auth/handoff/exchange` を実装
+  - source identity で create
+  - target identity で exchange
+  - exchange 応答の `Set-Cookie` を target `Identity.cookies` にマージ
+  - token / handoff token の repr / CLI 出力伏せ字
+  - 429 / 5xx の `retry_after` リトライ
+  - curl_cffi がなければ urllib にフォールバック
+- `get_profile()` の上書きで web / desktop / mobile の UA・バージョンを変更した場合、client hints / `tls_impersonate` / `client_version` などを再計算する（以前は profile の旧値が残る潜在バグがあった）
+- CLI: `handoff create|exchange|flow`（ライブ実行は `--confirm-live` 必須）
+
+### 3.2 公開 API（`worker/`、`https://mee.bar`）
+
+- API キー不要、Discord token 不要
+- 返すもの:
+  - `properties`: X-Super-Properties オブジェクト
+  - `encoded`: base64 XSP
+  - `headers`: REST headers（`Authorization` / `Cookie` なし）
+  - `gateway`: URL、upgrade headers、token を除いた IDENTIFY、OP40/OP41
+  - `profile`: 実効 profile の説明
+  - `metadata`: token-free / override 状態
+- 主なエンドポイント:
+  - `GET /`
+  - `GET /v1/health`
+  - `GET /v1/profiles`
+  - `GET /v1/profiles/:profile`
+  - `GET|POST /v1/properties/:profile`（`/api/v2/properties/:profile` も同じ）
+  - `GET|POST /v1/identity/:profile`
+  - `GET|POST /v1/identity`（`?profile=` / body `profile`）
+- 任意 UA / XSP 対応:
+  - `user_agent` を渡すと UA から profile を導出し、バージョン、client hints、`tls_impersonate` を再計算
+  - 対応 UA: Chrome / Edge / Opera / Samsung Internet / Firefox / Safari / Chrome iOS / Firefox iOS / Discord Desktop（Electron）/ Phoenix / Discord Android / iOS アプリ
+  - `xsp` / `super_properties` / `xsp_b64` で XSP の任意フィールドを上書き
+  - 上書きは `properties` / `encoded` / headers / IDENTIFY に反映
+  - `xsp.browser_user_agent` は `user_agent` 未指定時の UA 導出にも使用
+- token / Cookie の扱い:
+  - レスポンスに `Authorization` / `Cookie` を含めない
+  - query / body の `token`、`authorization`、`cookie(s)`、`access_token`、`handoff_token` などを `400` で拒否
+  - 公開 Worker に `/auth/handoff` は置かない
+
+---
+
+## 4. 検証方法と結果
+
+### 4.1 自動テスト
+
+| 対象 | コマンド | 結果 |
+|---|---|---|
+| Python | `python3 -m compileall -q .` + `python3 -m unittest discover -s tests -v` | **39 tests passed** |
+| Worker | `cd worker && npm test` | **87 tests passed** |
+
+Worker の 87 テストの内訳:
+
+- 全 60 profile の Python パリティ（XSP、encoded、REST headers、Gateway headers、IDENTIFY、OP40/OP41、describe）
+- 全 60 profile の UA パース / `applyUserAgentToProfile` round-trip
+- 安定 profile の `profileFromUserAgent` 導出
+- Chrome 142 の client hints / TLS target 検証
+- API テスト（profiles、identity、properties、CORS、エラー、token/Cookie 拒否、任意 UA、XSP 上書き、XSP session fields 同期、XSP バリデーション）
+- QoS heartbeat の文字列 version 変換、`gatewayUrl(null)` の null 安全化
+
+### 4.2 未認証 API 契約の実 API プローブ
+
+Discord の認証不要エンドポイントに対して、トークンなしで確認しました。
+
+| リクエスト | 結果 |
+|---|---|
+| `POST /api/v9/auth/handoff/exchange` に不正 `handoff_token` | `400` / code `50035` / `handoff_token: TOKEN_INVALID` |
+| `key` 欠落 | `400` / `BASE_TYPE_REQUIRED` |
+| `handoff_token` 欠落 | `400` / `BASE_TYPE_REQUIRED` |
+| `Content-Type: application/json` なし | `400` / `CONTENT_TYPE_INVALID` |
+| exchange に不正な `Authorization` を付与 | body 検証が行われ、`Authorization` は無視される |
+| create を未認証または不正 `Authorization` で実行 | `401` / code `0` |
+| create を Cookie のみで実行 | `401` / code `0` |
+| exchange 応答 | エラー時も `__dcfduid` / `__sdcfduid`（および環境により `_cfuvid`）の `Set-Cookie` を設定 |
+
+`/login/handoff?handoff_token=...&handoff_key=...` は SPA HTML を返し、読み込まれる公開 JS チャンクからは exchange 呼び出し箇所を特定できませんでした（`web.js` に endpoint 定義のみ）。
+
+### 4.3 実トークンでの handoff 検証（Chrome 142 Windows）
+
+使用 identity:
+
+- UA: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36`
+- `Sec-CH-UA`: `"Chromium";v="142", "Google Chrome";v="142", "Not_A Brand";v="99"`
+- `tls_impersonate`: `chrome142`
+- XSP: `browser_version=142.0.0.0`、`client_build_number=698700`、locale `en-US`、timezone は実行環境（Asia/Dubai）
+
+| 手順 | 結果 |
+|---|---|
+| source `/users/@me` | `200` |
+| Chrome 142 → Chrome 142: `/auth/handoff` create | 成功（handoff_token 61 文字） |
+| Chrome 142 → Chrome 142: exchange | 成功（新 token 72 文字） |
+| 交換後 token の `/users/@me` | `200` |
+| source token の `/users/@me` | `200` |
+| Chrome 142 → Desktop (`discord-desktop-stable-windows`): create | 成功 |
+| Chrome 142 → Desktop: exchange | 成功 |
+| Desktop token の `/users/@me` | `200` |
+| Desktop token の Gateway | HELLO op10（heartbeat 41250）→ IDENTIFY → **READY 受信**（user / analytics_token / session 系フィールドあり） |
+| +20 秒 / +40 秒時点 | Desktop token `200`、source token `200` |
+| `/auth/sessions` | `Discord Client` セッションが追加 |
+
+### 4.4 連鎖 handoff 検証
+
+`Chrome 142 → Desktop → Firefox → Edge → iPhone → Android` を、各ホップで直前のトークンを次の source token として実行しました。
+
+| ホップ | create | exchange | 新 token `/users/@me` | 備考 |
+|---|---|---|---|---|
+| Chrome 142 → Desktop | 成功 | 成功 | `200` | `discord-desktop-stable-windows` |
+| Desktop → Firefox | 成功 | 成功 | `200` | `firefox-windows` |
+| Firefox → Edge | 成功 | 成功 | `200` | `edge-windows` |
+| Edge → iPhone | 成功 | 成功 | `200` | `discord-ios` |
+| iPhone → Android | 成功 | 成功 | `200` | `discord-android` |
+
+追加確認:
+
+- 全 6 トークン（Chrome 142 / Desktop / Firefox / Edge / iPhone / Android）が、連鎖完了時点および **+20 秒後** に `/users/@me` で `200`
+- `/auth/sessions` に以下のクライアントセッションを確認
+  - Windows `Discord Client`
+  - Windows `Firefox`
+  - Windows `Edge`
+  - `Discord iOS`
+  - `Discord Android`
+  - 既存の Chrome セッションも残存
+- 単一トークン検証では、連鎖の Gateway READY は Desktop ホップのみ確認。9 トークン検証での Gateway 結果は 4.5 を参照。
+
+### 4.5 9トークン追加検証（Chrome 142 UA 取得）
+
+追加で提供された 9 トークン（T1〜T9、すべて同じ Chrome 142 Windows UA で取得）を検証しました。
+
+#### 4.5.1 source token の生存
+
+| Token | source `/users/@me` | 備考 |
+|---|---|---|
+| T1 | `401` | 検証開始時点で既に無効。以降の検証対象から除外 |
+| T2 | `200` | 以降の連鎖 handoff を実施 |
+| T3 | `200` | 〃 |
+| T4 | `200` | 〃 |
+| T5 | `200` | 〃 |
+| T6 | `200` | 〃 |
+| T7 | `200` | 〃 |
+| T8 | `200` | 〃 |
+| T9 | `200` | 〃 |
+
+- T2〜T9 は 8 つの異なるアカウントでした（ユーザー ID は非表示）。
+- source 確認には `https://mee.bar/v1/identity` が `user_agent`（Chrome 142）から生成した headers を使用しました。
+
+#### 4.5.2 8アカウントの連鎖 handoff
+
+T2〜T9 の各アカウントで、`Chrome 142 → Desktop → Firefox → Edge → iPhone → Android` を実行しました。
+
+| Token | source | Chrome→Desktop | Desktop→Firefox | Firefox→Edge | Edge→iPhone | iPhone→Android | 最終 6 token REST |
+|---|---|---|---|---|---|---|---|
+| T2 | 200 | 200 | 200 | 200 | 200 | 200 | すべて 200 |
+| T3 | 200 | 200 | 200 | 200 | 200 | 200 | すべて 200 |
+| T4 | 200 | 200 | 200 | 200 | 200 | 200 | すべて 200 |
+| T5 | 200 | 200 | 200 | 200 | 200 | 200 | すべて 200 |
+| T6 | 200 | 200 | 200 | 200 | 200 | 200 | すべて 200 |
+| T7 | 200 | 200 | 200 | 200 | 200 | 200 | すべて 200 |
+| T8 | 200 | 200 | 200 | 200 | 200 | 200 | すべて 200 |
+| T9 | 200 | 200 | 200 | 200 | 200 | 200 | すべて 200 |
+
+- 各セルの値は、exchange 後の新 token で `/users/@me` を叩いた結果です。
+- 全 8 アカウント・40 ホップすべてで create / exchange が成功し、各ホップの新 token が `200` を返しました。
+- 各アカウントの最終 6 トークン（source + 5 ターゲット）が検証直後に `200`。
+- T2 では same-profile `Chrome 142 → Chrome 142` も成功（target REST 200）。
+
+#### 4.5.3 Gateway READY
+
+- **source token T2〜T9**: 8/8 で Gateway READY（HELLO op10 → IDENTIFY → READY、user / analytics_token / session_id あり）。
+- **T2 の連鎖先**（Gateway テスト直前の REST `/users/@me` は全ターゲット 200）:
+
+| Target | Gateway READY | 備考 |
+|---|---|---|
+| Desktop | 成功 | READY 受信 |
+| Firefox | 成功 | READY 受信 |
+| Edge | 失敗 | `op9`（INVALID_SESSION, `d: false`） |
+| iPhone | 成功 | READY 受信 |
+| Android | 失敗 | `op9`（INVALID_SESSION, `d: false`） |
+
+- Edge / Android は Gateway テスト直前の REST `/users/@me` が `200` でしたが、Gateway は `op9` を返しました。原因は未確定であり、レート制限解除後の再検証が必要です。
+
+#### 4.5.4 エラー系
+
+- **誤った key**: `400` / code `50035` / `Invalid Form Body`。
+- **誤 key の後に正しい key で exchange**: 成功（target REST 200）。誤 key は handoff token を消費しませんでした。
+- **handoff token 再利用**: 1 回目の exchange は成功し、target REST は 200。2 回目の exchange はレート制限（`429`）に当たり、`400 TOKEN_INVALID` を確認できませんでした。
+- **エラー検証後の source token**: `200`。
+
+#### 4.5.5 レート制限
+
+- 9 トークン検証の終盤、`/auth/handoff/exchange` が `429` を返し、`retry_after` は **3595.758 秒（約 1 時間）** でした。
+- 大量の handoff を短時間に実行するツールは、このレート制限を前提に待機・直列化・再開が必要です。
+- レート制限到達後は handoff 作成を停止し、既存の source token に対する REST / Gateway の読み取り検証のみ継続しました。
+
+#### 4.5.6 追加の安定性確認
+
+- T2〜T9 の source token は、連鎖検証と追加の Gateway 検証の後もすべて REST 200 でした。
+- T2〜T9 の source token は Gateway READY 8/8 でした。
+- 連鎖先トークンの +20 秒 / +60 秒安定性は、レート制限到達と検証スクリプトのセッション終了により全アカウントでは未取得です。単一トークン検証では Desktop / source の +40 秒、連鎖 6 トークンの +20 秒を確認済みです。
+
+### 4.6 公開 API の実トークン検証
+
+`https://mee.bar` の API が生成した Chrome 142 headers を実トークンに適用して確認しました。
+
+| 確認 | 結果 |
+|---|---|
+| `POST /v1/identity` に `user_agent`（Chrome 142） | `200`、profile `chrome-windows`、`browser_version=142.0.0.0`、`tls_impersonate=chrome142`、`Sec-CH-UA` 142、`profile_source=user_agent` |
+| レスポンスに `Authorization` / `Cookie` | 含まれない |
+| `gateway.identify.d.token` | 含まれない |
+| `POST /v1/identity/chrome-windows` に `xsp` 上書き | `200`、`properties` / `encoded` / IDENTIFY に反映、`xsp_overridden=true` |
+| API 生成 headers + 実トークンで `/users/@me` | `200` |
+| API 生成 headers + 実トークンで `/auth/handoff` create | `200` |
+| Desktop identity で exchange | 成功 |
+| Desktop token で `/users/@me` | `200` |
+| 検証後の source token `/users/@me` | `200` |
+
+### 4.7 公開 API の token / Cookie 拒否
+
+`https://mee.bar` で確認:
+
+- `?token=...` / `?authorization=...` / `?cookies=...` / `?access_token=...` → `400` / `tokens_not_accepted`
+- POST body の `handoff_token` など → `400` / `tokens_not_accepted`
+- エラーレスポンスに送信した値は含まれない
+- `Authorization` header を付けて API を呼んでもレスポンスに転送されない
+- CORS preflight → `204`
+
+### 4.8 運用上の観測（Cloudflare エッジ）
+
+検証中に、`https://mee.bar` への **Python urllib の既定 User-Agent**（`Python-urllib/3.14`）リクエストが Cloudflare エッジで `403`（`error code: 1010`）になることを確認しました。
+
+- `curl`、Python `requests`、カスタム User-Agent は `200`
+- `curl_cffi` の一部 TLS impersonation で接続リセットが観測された回あり（再試行では成功）
+- これは Worker ではなく Cloudflare ゾーンのボット / ブラウザ整合性チェックによるもので、公開 API を Python クライアントから広く使う場合はゾーン側の設定確認が必要です。
+
+### 4.9 任意 UA / XSP の実 API 検証
+
+`https://mee.bar` に対して、任意 UA / XSP 対応の実 API 検証を **981 チェック**実行し、**失敗 0** でした。
+
+| 項目 | 結果 |
+|---|---|
+| 全 60 profile の `profile` + `user_agent` 指定 | 60/60 成功。profile / UA / XSP / encoded / headers / IDENTIFY の整合、`Authorization` / `Cookie` / `token` 非包含を確認 |
+| 曖昧でない stable profile の `user_agent` のみ指定 | 27/27 成功（profile 導出、`metadata.profile_source=user_agent`） |
+| カスタム UA 10 ケース | 10/10 成功（Chrome 142 / Chrome 143 macOS / Edge 142 / Firefox 161 / Safari 27 / Chrome Android 145 / Desktop custom / Phoenix custom / Android custom / iOS custom） |
+| XSP 上書き | `xsp` の任意フィールド、`browser_version`、session fields（launch ID / signature / heartbeat / app_state / locale / device_vendor_id）同期、`xsp_b64`、headers / IDENTIFY / OP41 への反映を確認 |
+| 拒否・エラー | `token` / `cookie(s)` の query/body を 400 で拒否（値はエコーしない）、未知 UA 400、profile 不一致 400 |
+
+### 4.10 潜在バグの修正
+
+| 対象 | 修正内容 |
+|---|---|
+| Python `get_profile()` | web profile の `browser_version` / `browser_major` / `user_agent` 上書き時に client hints と `tls_impersonate` を再計算。desktop / mobile の UA 上書きでも `client_version` / `client_build_number` / hints / TLS を更新 |
+| Worker `Identity` | `xsp` で `client_launch_id` / `launch_signature` / `client_heartbeat_session_id` / `client_app_state` / `system_locale` / `device_vendor_id` を上書きした場合、`identity` オブジェクト・headers・OP41 にも同期 |
+| Worker validation | `xsp.browser_user_agent` が文字列でない場合を 400 で拒否。POST body のサイズ判定をバイト基準に修正 |
+| Worker `Identity` | QoS heartbeat の `version` 文字列を数値化。`gatewayUrl(null)` の null 安全化。不正な `heartbeat_ttl` をデフォルトにフォールバック |
+| Worker docs | `worker/README.md` を英語、`worker/README.ja.md` を日本語に分離 |
+
+---
+
+## 5. 考察
+
+### 5.1 handoff が成功した理由
+
+今回の検証では、source クライアントの UA / client hints / XSP / TLS target を一致させ、target クライアントも同じく一貫した identity で exchange しました。以前の失敗は、Chrome 142 トークンに対して Chrome 160 の UA / hints を使うなど、identity の不一致が原因だった可能性が高いです。
+
+### 5.2 ターゲットセッションの扱い
+
+`/auth/sessions` に Firefox / Edge / Discord iOS / Discord Android のセッションが追加されたことから、exchange 後のトークンはターゲットクライアントの identity で利用できる新しいセッションとして扱われていると考えられます。source token も検証範囲では失効しませんでした。
+
+### 5.3 API の任意 UA / XSP 対応
+
+- UA パーサーはカタログ 60 profile の UA をすべて解析でき、`applyUserAgentToProfile` で元の profile と完全に一致する round-trip を確認しました。
+- Chrome 142 のようにカタログ外のバージョンでも、UA から version / hints / TLS target を再計算できます。
+- XSP の任意フィールド上書きは、`encoded` / headers / IDENTIFY まで一貫して反映されます。
+- Brave / Vivaldi / Chromium は UA だけではブランドを判別できないため、`profile` 明示が必要です。
+- Desktop の release channel、iPad の OS version など、UA に現れない情報は `profile` 明示が必要です。
+- 実 API で 981 チェック（60 profile 明示、27 派生、10 カスタム UA、XSP 上書き、拒否・エラー）を実行し、失敗 0 を確認しました。
+- Python 版 `get_profile()` も web / desktop / mobile の UA・バージョン上書きで hints / TLS を再計算するよう修正しましたが、任意 UA から profile を自動導出する機能は Worker API 側のみです。
+
+### 5.4 セキュリティと運用
+
+- 公開 API は token / Cookie を受け取らない設計にしています。
+- handoff はローカル CLI / Python API に限定し、公開 Worker には置いていません。
+- Cloudflare エッジのボット判定が一部クライアントを 403 にするため、公開 API の利用者向けに「requests / curl / カスタム UA を使う」案内が必要です。
+- 検証には使い捨てアカウントと明示許可が必要です。Discord の ToS / アカウント停止リスクは残ります。
+
+---
+
+## 6. 制限と未検証事項
+
+1. **検証アカウント数**: 9 トークン（うち 8 アカウント生存、T1 は既に 401）。すべて Chrome 142 Windows UA 取得。
+2. **時間範囲**: 単一トークンで最長 +40 秒（Desktop）。9 トークン検証では連鎖直後の REST と、その後の source token REST / Gateway を確認。連鎖先トークンの +20 秒 / +60 秒は全アカウントでは未取得。
+3. **Gateway**: T2〜T9 の source token は 8/8 READY。連鎖先は T2 のみ検証し、Desktop / Firefox / iPhone が READY、Edge / Android は `op9`（INVALID_SESSION）。Edge / Android の原因は未確定。
+4. **他クライアント**: 実トークンは Chrome 142 のみ。他ブラウザ / バージョン / Desktop channel / Phoenix の実トークン検証は未実施。
+5. **エラー系**: 誤 key は 400、正しい key で後から exchange 可能。handoff token 再利用の 400 はレート制限で未確認。IP 不一致、期限切れも未検証。
+6. **レート制限**: `/auth/handoff/exchange` で `429` / `retry_after: 3595.758` 秒を観測。大規模検証は時間を空けて分割が必要。
+7. **API の UA パーサー**: カタログ形式が対象。未知 UA は `profile` 付きの文字列上書きのみ。Brave / Vivaldi / Chromium は profile 明示が必要。
+8. **Python の UA 対応**: `get_profile()` の上書きで hints / TLS は再計算されるが、profile を UA から自動導出する機能は Worker API のみ。
+9. **公開 API のエッジ設定**: Python urllib 既定 UA が Cloudflare で 403（`error code: 1010`）になる事象あり。
+
+---
+
+## 7. 残課題と再検証計画
+
+### 7.1 優先度高
+
+1. **Edge / Android の Gateway `op9` の原因特定**
+   - レート制限解除後、新しい handoff token で Edge / Android の Gateway READY を個別に再検証する。
+   - 候補: TLS impersonation target（Edge = chrome154、Android = chrome131_android）、client hints、`release_channel: googleRelease`、IDENTIFY `compress`、UA と TLS の組み合わせ。
+2. **handoff token 再利用の 400 確認**
+   - レート制限解除後、exchange を 2 回呼び、`400 / TOKEN_INVALID` を確認する。
+3. **連鎖先トークンの +20 秒 / +60 秒安定性**
+   - 8 アカウントすべてで source + 5 ターゲットの計 48 トークンを時間経過後に再確認する。
+
+### 7.2 優先度中
+
+4. **他 UA / バージョンでの検証**
+   - Chrome 142 以外の Chrome、Edge、Firefox、Safari、Desktop channel、Phoenix、Android / iOS 実トークン。
+   - `mee.bar` の `user_agent` / `xsp` モードで生成した headers が実トークンで使えるか。
+5. **エラー系**
+   - IP 不一致（proxy）、期限切れ handoff token、key 形式不正、Content-Type 不正。
+6. **Gateway の他ホップ**
+   - Firefox / Edge / iPhone / Android の Gateway READY を複数アカウントで確認。
+7. **レート制限の正確な範囲**
+   - アカウント単位か IP 単位か、`/auth/handoff` と `/auth/handoff/exchange` で別か、`retry_after` の正確なリセット条件。
+
+---
+
+## 8. API 利用例
+
+```bash
+# プロファイル一覧
+curl -s https://mee.bar/v1/profiles | jq
+
+# Chrome Windows の identity
+curl -s https://mee.bar/v1/identity/chrome-windows | jq
+
+# 任意 UA から profile を導出（Chrome 142）
+curl -s -X POST https://mee.bar/v1/identity \
+  -H 'content-type: application/json' \
+  -d '{
+    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+  }' | jq
+
+# XSP 上書き
+curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
+  -H 'content-type: application/json' \
+  -d '{"xsp": {"custom_field": "value"}}' | jq
+
+# セッション ID を固定して一貫 identity を再取得
+curl -s -X POST https://mee.bar/v1/identity/chrome-windows \
+  -H 'content-type: application/json' \
+  -d '{
+    "locale": "ja",
+    "timezone": "Asia/Tokyo",
+    "app_state": "focused",
+    "launch_id": "00000000-0000-4000-8000-000000000001",
+    "launch_signature": "00000000-0000-4000-8000-000000000002",
+    "heartbeat_session_id": "00000000-0000-4000-8000-000000000003"
+  }' | jq
+```
+
+返却された `headers` と `gateway.identify` には `Authorization` / `token` が含まれません。呼び出し側でローカルに付与してください。
+
+---
+
+## 9. セキュリティ / 倫理
+
+- 本レポートおよびリポジトリにトークン、Cookie、ユーザー ID、セッション ID を保存していません。
+- 検証は、この検証のために明示的に提供されたトークンに対してのみ実施しました。
+- 公開 API は Discord token / Cookie を受け取りません。
+- handoff はローカル CLI / Python API に限定し、公開 Worker には実装していません。
+- Discord の ToS 上、selfbot / 自動化 / トークン移行にはアカウント停止リスクがあります。検証は使い捨てアカウントで行ってください。
+
+---
+
+## 付録 A: API レスポンス主要フィールド
+
+| Field | 内容 |
+|---|---|
+| `profile` | 実効 profile（UA 導出後）の説明 |
+| `identity` | locale、timezone、app_state、launch ID、launch signature、heartbeat session ID、device vendor ID、installation ID、fingerprint、initialization timestamp |
+| `properties` | X-Super-Properties オブジェクト（XSP 上書き反映後） |
+| `encoded` | base64 エンコードされた XSP |
+| `headers` | REST headers（`Authorization` / `Cookie` なし） |
+| `gateway.url` | Gateway URL |
+| `gateway.headers` | Gateway upgrade headers |
+| `gateway.identify` | IDENTIFY payload（`d.token` なし） |
+| `gateway.qos_heartbeat` | OP40 QoS heartbeat payload |
+| `gateway.time_spent` | OP41 time-spent payload |
+| `tls_impersonate` | TLS impersonation target |
+| `metadata` | token-free 状態、profile_source、override 状態 |
+
+## 付録 B: 主なエラーコード
+
+| Status | Error | 意味 |
+|---|---|---|
+| 400 | `tokens_not_accepted` | token / Cookie 系フィールドが渡された |
+| 400 | `profile_required` | profile も user_agent もない |
+| 400 | `invalid_option` | オプション / XSP が不正 |
+| 400 | `invalid_json` | POST body が JSON でない |
+| 400 | `USER_AGENT_MISMATCH` | profile と user_agent が一致しない |
+| 400 | `UNSUPPORTED_USER_AGENT` | UA から profile を導出できない |
+| 404 | `PROFILE_NOT_FOUND` | 不明な profile |
+| 405 | `method_not_allowed` | 未対応 method |
+| 413 | `body_too_large` | POST body が大きすぎる |
+
+## 付録 C: プロファイル分類
+
+| Kind | 数 | 例 |
+|---|---:|---|
+| web | 30 | chrome-windows、brave-windows、edge-windows、firefox-windows、safari-macos、safari-ios、samsung-internet-android、chrome-ios、firefox-ios |
+| desktop | 24 | discord-desktop-{stable,ptb,canary,development}-{windows,macos,linux}、discord-phoenix-* |
+| mobile_app | 6 | discord-android、discord-android-beta、discord-android-canary、discord-android-samsung、discord-ios、discord-ipad |
+| 合計 | 60 | |
+
+---
+
+## 変更履歴
+
+- 2026-12-21: 初版。未認証 API 契約、Chrome 142 実トークン handoff、連鎖 handoff、API 任意 UA / XSP 対応、テスト結果を記載。
+- 2026-12-21: 9 トークン追加検証を追記。T1 は 401、T2〜T9 の 8 アカウントで same-profile / 5 ホップ連鎖 handoff 成功、source Gateway READY 8/8、T2 連鎖先 Gateway の Edge / Android op9、誤 key とレート制限（retry_after 3595.758 秒）を記載。
+- 2026-12-21: 任意 UA / XSP の実 API 検証（981 チェック、失敗 0）と潜在バグ修正（Python `get_profile` 上書き、Worker XSP 同期・validation・QoS/gatewayUrl ガード）、テスト数（Python 39 / Worker 87）を追記。
