@@ -134,6 +134,43 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("__sdcfduid=snew", identity.cookies)
         self.assertIn("foo=bar", identity.cookies)
 
+    def test_create_handoff_minimal_headers_omits_xsp_and_identity_headers(self):
+        identity = Identity(
+            get_profile("chrome-windows"),
+            cookies="foo=bar",
+            fingerprint="fp-1",
+        )
+        session = FakeSession(
+            [FakeResponse(200, {"handoff_token": "HANDOFF_SECRET"})]
+        )
+        token = create_handoff_token(
+            identity,
+            "AUTH_SECRET",
+            key="key-1",
+            session=session,
+            sleep=lambda _: None,
+            minimal_headers=True,
+        )
+        self.assertEqual(token.key, "key-1")
+        self.assertEqual(token.handoff_token, "HANDOFF_SECRET")
+        call = session.calls[0]
+        headers = call["headers"]
+        self.assertEqual(headers["Authorization"], "AUTH_SECRET")
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertIn("User-Agent", headers)
+        self.assertIn("Accept", headers)
+        self.assertIn("Accept-Language", headers)
+        self.assertIn("X-Discord-Locale", headers)
+        self.assertIn("X-Debug-Options", headers)
+        self.assertNotIn("X-Super-Properties", headers)
+        self.assertNotIn("Cookie", headers)
+        self.assertNotIn("X-Fingerprint", headers)
+        self.assertNotIn("Sec-CH-UA", headers)
+        self.assertNotIn("Origin", headers)
+        self.assertNotIn("Referer", headers)
+        self.assertNotIn("Sec-Fetch-Site", headers)
+        self.assertEqual(call["data"], b'{"key":"key-1"}')
+
     def test_exchange_omits_authorization_and_merges_cookies(self):
         identity = Identity(
             get_profile("discord-desktop-stable-windows"),
@@ -339,6 +376,33 @@ class HandoffCliTests(unittest.TestCase):
         args, kwargs = mocked.call_args
         self.assertEqual(args[1], "AUTH_SECRET")
         self.assertEqual(kwargs["key"], "key-1")
+
+    def test_cli_handoff_create_minimal_headers_flag(self):
+        out = io.StringIO()
+        with patch(
+            "discord_identity.cli.create_handoff_token",
+            return_value=HandoffToken(key="key-1", handoff_token="HANDOFF_SECRET"),
+        ) as mocked:
+            with contextlib.redirect_stdout(out):
+                code = cli.main(
+                    [
+                        "handoff",
+                        "create",
+                        "chrome-windows",
+                        "--token",
+                        "AUTH_SECRET",
+                        "--key",
+                        "key-1",
+                        "--minimal-headers",
+                        "--confirm-live",
+                    ]
+                )
+        self.assertEqual(code, 0)
+        self.assertNotIn("AUTH_SECRET", out.getvalue())
+        self.assertNotIn("HANDOFF_SECRET", out.getvalue())
+        args, kwargs = mocked.call_args
+        self.assertEqual(args[1], "AUTH_SECRET")
+        self.assertTrue(kwargs["minimal_headers"])
 
     def test_cli_handoff_exchange_redacts_token(self):
         out = io.StringIO()

@@ -127,7 +127,7 @@ handoff token は single-use で、作成元と同一 IP からのみ exchange �
 
 | 対象 | コマンド | 結果 |
 |---|---|---|
-| Python | `python3 -m compileall -q .` + `python3 -m unittest discover -s tests -v` | **54 tests passed** |
+| Python | `python3 -m compileall -q .` + `python3 -m unittest discover -s tests -v` | **70 tests passed** |
 | Worker | `cd worker && npm test` | **89 tests passed** |
 
 Worker の 89 テストの内訳:
@@ -541,6 +541,311 @@ Chrome 148 で取得したトークンを、Chrome 149 の identity で使う／
 
 ---
 
+## 11. トークン失効条件: 最小チェッカー vs XSP browser 不一致（2026-12-23）
+
+### 11.1 調査テーマ
+
+Chrome 159 macOS identity（`User-Agent` Chrome/159.0.0.0 macOS、`Sec-CH-UA` `"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"`）で取得したトークンを、Chrome 131 Windows の最小トークンチェッカー（`Authorization`、`Accept`、`Accept-Language`、`User-Agent`、`X-Discord-Locale`、`X-Debug-Options`、`Content-Type` のみ。`X-Super-Properties`、Cookie、fingerprint、client hints、fetch metadata なし）で確認したところ、`200` が返りトークンは失効しませんでした。その条件を特定します。
+
+### 11.2 方法
+
+- **Source token:** ユーザー提供の Chrome 159 macOS トークン。Source token は一致する Chrome 159 macOS identity での health check と handoff 作成にのみ使用し、破壊的 probe には使用しませんでした。
+- **Sacrificial token:** source token から handoff で作成した Chrome 159 macOS トークン（`Chrome 159 macOS → Chrome 159 macOS`）。破壊的 probe ごとに新しい handoff token を使用し、source token は一貫して REST `200` のままでした。
+- **Health check:** 完全一致の Chrome 159 macOS identity（UA、`Sec-CH-UA`、XSP、TLS `chrome154`）で `GET /api/v9/users/@me` を probe 後 +0秒/+5秒/+20秒に実行。
+- **REST probe:** source headers の1フィールドだけ変更、または最小チェッカー headers に任意の XSP を追加して `GET /api/v9/users/@me` を実行。
+- **Gateway probe:** WebSocket `wss://gateway.discord.gg/?v=9&encoding=json` で HELLO op10 → IDENTIFY op2 → READY/close。upgrade headers は source のまま、IDENTIFY `properties` を変更。
+- **IP 変更 probe:** 同じ Chrome 159 macOS identity と TLS `chrome154` を東京の SOCKS5 proxy（egress `37.19.205.178`）経由で送信。ローカルの egress は Durham, NC, US（`23.234.77.165`）。
+- トークンは出力・リポジトリ保存せず、`~/.capy/work` に mode `600` で置き、調査後に削除しました。
+
+### 11.3 結果
+
+| Probe | Token | 結果 | Token health |
+|---|---|---|---|
+| 最小チェッカー（XSP なし） | Source | `200` | +5秒で `200` |
+| UA のみ: Chrome 131 Windows | Handoff | `200` | +20秒で `200` |
+| `Sec-CH-UA` のみ: Chrome 131 Windows | Handoff | `200` | +20秒で `200` |
+| XSP `browser_version` のみ: `131.0.0.0` | Handoff | `200` | +20秒で `200` |
+| XSP `os` のみ: `Windows` / `10` | Handoff | `200` | +20秒で `200` |
+| XSP `client_build_number` のみ: `349522` | Handoff | `200` | +20秒で `200` |
+| XSP launch ID / launch signature / heartbeat のみ | Handoff | `200` | +20秒で `200` |
+| XSP `browser_user_agent` のみ: Chrome 131 Windows または Firefox UA | Handoff | `200` | +20秒で `200` |
+| 完全一致の Chrome 131 Windows identity（UA、hints、XSP、TLS `chrome131`） | Handoff | `200` | +20秒で `200` |
+| 完全一致の Chrome 131 Windows identity + 古い build `349522` | Handoff | `200` | +20秒で `200` |
+| XSP `browser` 欠落（最小 headers） | Handoff | `200` | +20秒で `200` |
+| XSP `browser` = `"Chrome"` 対照（最小 headers） | Handoff | `200` | +20秒で `200` |
+| XSP `browser` = `"Firefox"`（完全 headers） | Handoff | `200` | +5秒で `401` |
+| XSP `browser` = `"Firefox"`（最小 headers） | Handoff | `200` | +5秒で `401` |
+| XSP `browser` = `"Firefox"`（Gateway IDENTIFY） | Handoff | READY | +0秒で `401` |
+| XSP `browser` = `""`（最小 headers） | Handoff | `200` | +0秒で `401` |
+| IP 変更のみ（東京 proxy、source XSP） | Handoff | `200` | +20秒で `200` |
+| IP + XSP `os=Windows` を同時変更（東京 proxy、REST） | Handoff | `200` | +20秒で `200` |
+| IP + XSP `os=Windows` を同時変更（東京 proxy、Gateway IDENTIFY） | Handoff | READY | +20秒で `200` |
+
+- Source token は全 probe 後に REST `200` のままでした。
+- 失効した handoff session は `/auth/sessions` から消え、source session は残りました。
+- 東京 proxy 経由のリクエスト後も、`/auth/sessions` の handoff session の location は元の Raleigh, NC のままでした。
+
+### 11.4 解釈
+
+- 確認された binding field は `X-Super-Properties.browser`。異なる非空値はトークンを失効させ、空文字列も失効させます。`browser` フィールドが欠落している場合は無視されます。
+- 失効は probe に対して非同期です。REST は `200` を返した後 +5秒までに `401`、Gateway IDENTIFY は READY を返した直後（+0秒）に `401` になります。
+- UA、`Sec-CH-UA`、`browser_version`、`client_build_number`、launch ID、launch signature、heartbeat session ID、`browser_user_agent`、XSP `os` 単独、完全一致の Chrome 131 Windows identity（同一 browser・同一 IP）、IP 変更単独では、今回のテストで失効しませんでした。
+- aamiaa の API-only 報告では「XSP `os` と IP アドレスを同じステップで変更すると失効する」とされていますが、handoff で作成したトークンでは再現しませんでした。東京 proxy 経由の REST と Gateway IDENTIFY は +20秒まで生存し、`/auth/sessions` に東京 IP は記録されませんでした。login で取得したトークンや別の session/IP シグナルが必要な可能性があり、未検証として扱います。
+- ユーザーの最小チェッカーが生存したのは、`X-Super-Properties` を全く送らなかったためです。XSP に異なる `browser` を追加するチェッカーは `200` を返した後にトークンを失効させます。
+
+### 11.5 プロジェクトへの組み込み
+
+- `discord_identity/checker.py` を追加:
+  - `checker_headers(token, user_agent=..., locale=...)` — 最小 header set（XSP/Cookie/fingerprint/hints/fetch metadata なし）
+  - `check_token(token, ...)` — `GET /users/@me` を1回実行し、`TokenCheckResult`（`status`、`ok`、`user`、`error`、`code`、`retry_after`）を返す。トークンは返さない
+  - `DEFAULT_CHECKER_USER_AGENT` — 観測されたチェッカーの Chrome 131 Windows UA
+- CLI `check` を追加:
+  - `python3 -m discord_identity check --token "$TOKEN" --confirm-live`
+  - `--json`、`--user-agent`、`--locale`、`--timeout`。`--confirm-live` 必須、トークンは出力しない
+- `tests/test_checker.py`（14 tests）を追加: 最小 header set、locale、トークン伏せ字、200/401/429/network error、リトライなし、CLI 挙動、全60 profile の XSP `browser` 非空
+- README.md / README.ja.md、AGENTS.md、REPORT.md / REPORT.ja.md を更新。Python tests 68、Worker tests 89。
+
+### 11.6 制限
+
+- Source token 1件/1アカウント（Chrome 159 macOS）と handoff で作成した Chrome 159 macOS トークンのみ。login で取得した cross-browser/cross-OS トークンは未検証。
+- 観測 window は +20秒。長期影響は未検証。
+- IP 変更テストは公開 SOCKS5 proxy を使用し、`/auth/sessions` に proxy の location が記録されなかったため、サーバーが session IP 変更として扱っていない可能性があります。
+- Source token は破壊的 probe に使用していません。XSP `browser` の結果は handoff token で確認したもので、login token も同様と期待されますが、失効させての確認はしていません。
+- Brave/Edge/Firefox/Safari/Desktop の source token は利用できませんでした。これらの profile の `browser` 値はカタログテストで担保しており、実トークンでの失効テストは未実施です。
+
+---
+
+## 12. トークン失効条件と回避策の網羅調査（2026-12-23/24）
+
+### 12.1 調査テーマ
+
+セクション 11 で `X-Super-Properties.browser` が確認された失効トリガーであると分かった後、このフェーズでは次を調べました。
+
+1. どのリクエスト field、header、endpoint、Gateway payload がトークンを失効させ、どれが安全か？
+2. handoff、remote auth、one-time login、logout など、どのような回避策があり、その限界は何か？
+
+### 12.2 方法
+
+- **Source token:** ユーザー提供の Chrome 159 macOS トークン。一致する identity での health check と handoff 作成にのみ使用し、破壊的 probe には使用していません。
+- **Sacrificial token:** handoff で作成した Chrome 159 macOS（`h1`–`h7`、`b1`–`b8`）、Chrome 131 Windows（`t_chrome131`）、Firefox macOS（`t_firefox_mac`）、Android（`t_android`）。破壊的 probe ごとに新しいトークンを使用し、source token は一貫して REST `200` のままでした。
+- **Health check:** 一致する完全な identity で +0秒/+5秒/+20秒。安全確認には最小 header（XSP なし）を使用。
+- **REST probe:** `GET /users/@me` で 1 field/header だけ変更、または最小 header + カスタム XSP。endpoint matrix は最小 header と XSP `{"browser":"Chrome"}` で実施。
+- **Gateway probe:** `wss://gateway.discord.gg/?v=9&encoding=json`、HELLO op10 → IDENTIFY op2 → READY/close。mobile profile の binary zstd frame は decode して確認。
+- **Handoff:** target profile で create/exchange し、`/auth/sessions` で target session を確認。logout は `POST /auth/logout`。
+- **Remote auth:** WebSocket `wss://remote-auth-gateway.discord.gg/?v=2`、RSA-OAEP 2048 handshake、nonce proof、`pending_remote_init` fingerprint 確認、mobile `POST /users/@me/remote-auth` と `/finish`（または `/cancel`）、desktop の `pending_ticket` 復号。
+- **One-time login / error contract:** 未認証の `POST /auth/one-time-login` と `POST /auth/handoff/exchange` に dummy/欠落 field を送信。
+- トークンはリポジトリに出力・保存していません。`~/.capy/work` に mode `600` で保存し、調査後に削除しました。
+
+### 12.3 結果
+
+#### 12.3.1 XSP `browser` 値マトリクス（Chrome 159 macOS handoff token）
+
+| XSP `browser` 値 | Probe | Token health | 結果 |
+|---|---|---|---|
+| `"Chrome"`（一致） | REST 200 | +0/+5/+20秒で 200 | 生存 |
+| 欠落（`browser` key なし） | REST 200 | +0/+5/+20秒で 200 | 生存 |
+| `""` | REST 200 | +0秒で 401 | 失効 |
+| `"chrome"` | REST 200 | +0秒で 401 | 失効 |
+| `"CHROME"` | REST 200 | +5秒で 401 | 失効 |
+| `"ChRoMe"` | REST 200 | +5秒で 401 | 失効 |
+| `"Chrome "`（末尾空白） | REST 200 | +5秒で 401 | 失効 |
+| `" Chrome"`（先頭空白） | REST 200 | +5秒で 401 | 失効 |
+| `"Chromium"` | REST 200 | +5秒で 401 | 失効 |
+| `"Firefox"` | REST 200 | +5秒で 401 | 失効 |
+| `"Google Chrome"` | REST 200 | +0秒で 401 | 失効 |
+| `"Discord Client"` | REST 200 | +5秒で 401 | 失効 |
+| `null` | REST 200 | +5秒で 401 | 失効 |
+| `123` | REST 200 | +5秒以内に 401 | 失効 |
+| `true` | REST 200 | +5秒以内に 401 | 失効 |
+| 重複 key `{"browser":"Chrome","browser":"Firefox"}` | REST 200 | +0秒で 401 | 失効（最後の値が有効） |
+| 重複 key `{"browser":"Firefox","browser":"Chrome"}` | REST 200 | +0/+5秒で 200 | 生存（最後の値が有効） |
+| key の大文字小文字 `{"Browser":"Chrome"}` | REST 200 | +0/+5秒で 200 | 生存（`browser` 欠落として無視） |
+| 余分な nested field | REST 200 | +0/+5秒で 200 | 生存 |
+
+- 存在する `browser` 値が source browser 文字列と完全一致しない場合、トークンは失効します。大文字小文字と空白に敏感で、非文字列や `null` も失効させます。
+- `browser` key の欠落は無視されます。壊れた XSP（不正 base64、不正 JSON、JSON array/string/null/number、plain JSON、padding なし、URL-safe base64、Unicode escape `\u0043hrome`）はすべて生存しました。サーバーは parse できない XSP を無視するようです。
+- Probe 自体は 200 を返し、失効は非同期です（+0秒または +5秒で観測）。
+- クロスブラウザ確認: Firefox macOS handoff token（source browser `"Firefox"`）は XSP `browser="Chrome"` で +0秒に失効し、Android handoff token（source browser `"Discord Android"`）も XSP `browser="Chrome"` で +0秒に失効し、Safari macOS handoff token（source browser `"Safari"`）は XSP `browser="Chrome"` で +5秒に失効し、Desktop Windows handoff token（source browser `"Discord Client"`）は XSP `browser="Chrome"` で +5秒に失効しました（元の issue #954 のシナリオ）。ルールは web/desktop/mobile token で対称です。
+
+#### 12.3.2 その他の XSP field と完全 identity
+
+| Probe | Token health | 結果 |
+|---|---|---|
+| `browser="Chrome"` 以外の全 XSP field を不一致/不正にした最大不一致（REST） | +0/+5/+20秒で 200 | 生存 |
+| `browser="Chrome"` 以外の全 XSP field を不一致/不正にした最大不一致（Gateway IDENTIFY） | READY、+0/+5/+20秒で 200 | 生存 |
+| 最小 XSP `{"browser":"Chrome"}` | +0/+5/+20秒で 200 | 生存 |
+| 最小 XSP `{}` | +0/+5/+20秒で 200 | 生存 |
+| 最小 XSP `{"browser":"Chrome","os":"Windows"}` | +0/+5/+20秒で 200 | 生存 |
+| 最小 XSP `{"browser":"Chrome","os":"Windows","browser_version":"131.0.0.0","client_build_number":349522}` | +0/+5/+20秒で 200 | 生存 |
+| Firefox macOS の完全 identity で XSP `browser` のみ `"Chrome"` に強制 | +0/+5/+20秒で 200 | 生存 |
+| XSP `browser_version` のみ `131.0.0.0` | +20秒で 200 | 生存 |
+| XSP `os` のみ `Windows` / `10` | +20秒で 200 | 生存 |
+| XSP `client_build_number` のみ `349522` | +20秒で 200 | 生存 |
+| XSP launch ID / launch signature / heartbeat のみ | +20秒で 200 | 生存 |
+| XSP `browser_user_agent` のみ Chrome 131 Windows または Firefox UA | +20秒で 200 | 生存 |
+| 完全一致の Chrome 131 Windows identity（UA、hints、XSP、TLS `chrome131`） | +20秒で 200 | 生存 |
+| 古い build `349522` の Chrome 131 Windows identity | +20秒で 200 | 生存 |
+
+- 重要なのは `browser` のみです。その他の XSP field、UA、`Sec-CH-UA`、browser version、build number、launch ID/signature、heartbeat session ID、`browser_user_agent` は不一致でもトークンを失効させません。
+
+#### 12.3.2.1 ハイブリッド identity テスト（Firefox UA + XSP `browser="Chrome"`）
+
+`get_profile("firefox-macos", browser="Chrome")` で handoff target を作成しました（Firefox 162 macOS UA、`Sec-CH-UA` なし、XSP `browser="Chrome"`、XSP `os="Mac OS X"`）。Exchange は成功（200）し、得られたトークンをテストしました。
+
+| Probe | 結果 | Token health |
+|---|---|---|
+| ハイブリッド identity（Firefox UA + XSP `browser="Chrome"`） | REST 200 | +0/+5秒で 200 |
+| `/auth/sessions` 最新 `client_info` | `os=Mac OS X, platform=Chrome` | — |
+| ハイブリッド identity で Gateway READY | READY | +0/+5秒で 200 |
+| 最小 header + XSP `browser="Chrome"` | REST 200 | +0/+5秒で 200 |
+| 最小 header + XSP `{}`（`browser` 欠落） | REST 200 | +0/+5秒で 200 |
+| 完全な Chrome macOS identity（Chrome UA + XSP `browser="Chrome"`） | REST 200 | +0/+5秒で 200 |
+| 完全な Firefox identity（Firefox UA + XSP `browser="Firefox"`） | REST 200 | +5秒で 401 |
+
+- UA が Firefox でも session platform は `Chrome` と記録されました。トークンは UA ではなく XSP `browser` 文字列に紐づいています。Firefox UA + XSP `browser="Chrome"` は生存し、XSP `browser` だけを `"Firefox"` に変えると +5秒で失効しました。
+- バインド field は `X-Super-Properties.browser` であり、UA はバインド field ではないことを確認しました。ただし coherence と anti-abuse の安全性のため、完全な profile を一致させることを引き続き推奨します。
+
+#### 12.3.3 最小 header と UA マトリクス
+
+最小 header = `Authorization`、`Accept`、`Accept-Language`、`User-Agent`、`X-Discord-Locale`、`X-Debug-Options`、`Content-Type`。`X-Super-Properties`、Cookie、fingerprint、client hints、fetch metadata は含みません。
+
+| UA | Probe | Token health | 結果 |
+|---|---|---|---|
+| Chrome 159 macOS（source） | 200 | +0/+5秒で 200 | 生存 |
+| Chrome 131 Windows | 200 | +0/+5秒で 200 | 生存 |
+| Chrome 160 Windows | 200 | +0/+5秒で 200 | 生存 |
+| Chrome 159 Linux | 200 | +0/+5秒で 200 | 生存 |
+| Chrome Android | 200 | +0/+5秒で 200 | 生存 |
+| Firefox macOS / Windows / Android | 200 | +0/+5秒で 200 | 生存 |
+| Safari macOS / iOS | 200 | +0/+5秒で 200 | 生存 |
+| Edge Windows / Android | 200 | +0/+5秒で 200 | 生存 |
+| Brave Windows | 200 | +0/+5秒で 200 | 生存 |
+| Opera Windows | 200 | +0/+5秒で 200 | 生存 |
+| Vivaldi Windows | 200 | +0/+5秒で 200 | 生存 |
+| Samsung Internet Android | 200 | +0/+5秒で 200 | 生存 |
+| Chrome iOS / Firefox iOS | 200 | +0/+5秒で 200 | 生存 |
+| Discord Desktop Windows / macOS | 200 | +0/+5秒で 200 | 生存 |
+| Discord Phoenix Windows | 200 | +0/+5秒で 200 | 生存 |
+| Discord Android / iOS | 200 | +0/+5秒で 200 | 生存 |
+| curl | 200 | +0/+5秒で 200 | 生存 |
+| Python-urllib | 403（Cloudflare edge） | +0/+5秒で 200 | トークンは生存 |
+| 空 UA | 200 | +0/+5秒で 200 | 生存 |
+
+- XSP なしの場合、どの UA でもトークンは生存します。Python-urllib の UA は Cloudflare に 403 で拒否されましたが、トークンは失効しませんでした。
+
+#### 12.3.4 Gateway IDENTIFY と upgrade header
+
+| Probe | Gateway 結果 | Token health | 結果 |
+|---|---|---|---|
+| 完全な source IDENTIFY（control） | READY | +0/+5秒で 200 | 生存 |
+| `properties={"browser":"Chrome"}` | READY | +0/+5秒で 200 | 生存 |
+| `properties={}` | READY | +0/+5秒で 200 | 生存 |
+| `properties` 欠落 | op9 INVALID_SESSION | +0/+5秒で 200 | 生存 |
+| `properties={"browser":"Chrome","os":"Windows"}` | READY | +0/+5秒で 200 | 生存 |
+| `properties={"browser":"Chrome","os":"Windows","browser_version":"131.0.0.0","client_build_number":349522}` | READY | +0/+5秒で 200 | 生存 |
+| `properties={"browser":"Chrome","os":"Android"}` / `"iOS"` / `"Linux"` | READY | +0/+5秒で 200 | 生存 |
+| `properties={"browser":"Chrome"}` で `client_state` / `qos_token` / `presence` なし、またはすべてなし | READY | +0/+5秒で 200 | 生存 |
+| `capabilities=0` | READY | +0/+5秒で 200 | 生存 |
+| `compress=false` | READY | +0/+5秒で 200 | 生存 |
+| `client_state={}` / `client_state={"guild_versions":{}}` | READY | +0/+5秒で 200 | 生存 |
+| token のみの payload `{"op":2,"d":{"token":...,"properties":{"browser":"Chrome"}}}` | READY | +0/+5秒で 200 | 生存 |
+| token のみ + `compress=false` / `capabilities` / `presence` / `qos_token` / `client_state` / すべて | READY | +0/+5秒で 200 | 生存 |
+| `properties={"browser":"chrome"}`（小文字） | READY | +0秒で 401 | 失効 |
+| Gateway upgrade header: Firefox UA/no hints、Chrome 131 Windows UA、UA なし、Origin なし、hints なし、Accept-Language なし、Origin のみ（すべて `properties={}`） | READY | +0/+5秒で 200 | 生存 |
+| Gateway IDENTIFY で `browser` 欠落 | READY | +0/+5秒で 200 | 生存 |
+
+- Gateway IDENTIFY も同じ `properties.browser` ルールです。その他の IDENTIFY field と upgrade header はトークン生存には必須ではありません。`properties` 欠落は op9 INVALID_SESSION を返しますが、トークンは失効しません。
+
+#### 12.3.5 REST endpoint、header、auth variant
+
+- 最小 header（XSP なし）と XSP `{"browser":"Chrome"}` の両方で 200 を返した endpoint: `/users/@me`、`/users/@me/guilds`、`/users/@me/settings`、`/auth/sessions`、`/users/@me/connections`、`/users/@me/relationships`、`/users/@me/channels`、`/users/@me/affinities/guilds`、`/users/@me/consent`、`/users/@me/library`、`/users/@me/notes`。`/users/@me/applications` は 404。トークンはすべて生存。
+- 生存した header variant: 不正な `X-Fingerprint`、不正な `Cookie`、不正な `X-Installation-ID`、不正な timezone、locale `ja`、`Origin`/`Referer` example.com、`Sec-Fetch-Site: cross-site`、不正な `X-Debug-Options`、不正な `X-Context-Properties`、不正な `X-Routing-Key`、不正な `X-Discord-TC`、`X-Failed-Requests`、`Content-Type: text/plain`、`Accept: application/json`、`Accept-Encoding: identity`。
+- Auth variant: `Authorization: Bot <token>` → 401 でトークン生存、`Authorization: Bearer <token>` → 401 でトークン生存、末尾空白 → 200 でトークン生存、`Authorization` 欠落 → 401 でトークン生存。
+
+#### 12.3.6 Handoff target と contract
+
+| Target | Create | Exchange | REST | Gateway | Session `client_info` | Logout |
+|---|---|---|---|---|---|---|
+| `chrome-windows`（Chrome 131 Windows） | 200 | 200 | 200 | READY | os=Windows, platform=Chrome, location=Raleigh | 204、その後 token 401、source 200 |
+| `discord-android` | 200 | 200 | 200 | READY（zstd binary decode） | os=Android, platform=Discord Android, location=Raleigh | 未実施（mismatch test に使用） |
+| `firefox-macos` | 200 | 200 | 200 | READY | os=Mac OS X, platform=Firefox, location=Dubai | 未実施（mismatch test に使用） |
+| `safari-macos` | 200 | 200 | 200 | READY | os=Mac OS X, platform=Safari, location=Dubai | 未実施（mismatch test に使用） |
+| `discord-desktop-stable-windows` | 200 | 200 | 200 | READY | os=Windows, platform=Discord Client, location=Dubai | 未実施（mismatch test に使用） |
+| `discord-phoenix-stable-windows` | 200 | 200 | 200 | READY | os=Windows, platform=Discord Client, location=Raleigh | 未実施（mismatch test に使用） |
+| `edge-windows` | 200 | 200 | 200 | READY | os=Windows, platform=Edge, location=Raleigh | 未実施（mismatch test に使用） |
+| `chrome-android` | 200 | 200 | 200 | READY | os=Android, platform=Android Chrome, location=Raleigh | 未実施（mismatch test に使用） |
+| `discord-ios` | 200 | 200 | 200 | READY | os=iOS, platform=Discord iOS, location=Raleigh | 未実施（mismatch test に使用） |
+| `brave-windows` | 200 | 200 | 200 | READY | os=Windows, platform=Chrome, location=Raleigh | 未実施（mismatch test に使用） |
+| `opera-windows` | 200 | 200 | 200 | READY | os=Windows, platform=Opera, location=Raleigh | 未実施（mismatch test に使用） |
+| `samsung-internet-android` | 200 | 200 | 200 | READY | os=Android, platform=Android Chrome, location=Raleigh | 未実施（mismatch test に使用） |
+| `firefox-android` | 200 | 200 | 200 | READY | os=Android, platform=Android Firefox, location=Raleigh | 未実施（mismatch test に使用） |
+| `safari-ios` | 200 | 200 | 200 | READY | os=iOS, platform=Mobile Safari, location=Raleigh | 未実施（mismatch test に使用） |
+
+- 最小 header（XSP なし）での handoff create は 200 で成功しました。Create に XSP は不要です。
+- Handoff exchange は `Content-Type: application/json` が必要です。Content-Type の欠落/不一致 → 400 code 50035 `CONTENT_TYPE_INVALID`、field 欠落 → 400 code 50035 `BASE_TYPE_REQUIRED`、不正 token → 400 code 50035 `TOKEN_INVALID`。Exchange は `Authorization` header を無視します。
+- Handoff token は single-use、IP bound、短命です。20:59:23Z と 21:13:39Z に作成した token は 20:59:56Z（33秒後）と 21:13:54Z（15秒後）に `TOKEN_EXPIRED` を返しました。Exchange 直前に新しい handoff token を作成してください。Create は短い rate limit（連続実行で `retry_after` 0.3秒）、exchange は Discord の shared resource による rate limit（`429` code `40062`、`retry_after` 5.0 だが cooldown は数分続くことがある）を受けます。
+- Android token: XSP `browser="Discord Android"` 一致で生存、`browser` 欠落で生存、完全 Android identity で生存。Android → Chrome handoff create は成功、exchange は 429。
+- Firefox token: XSP `browser="Firefox"` 一致で生存、`browser` 欠落で生存、完全 Firefox identity で生存、XSP `browser="Chrome"` で +0秒に失効。Firefox → Chrome handoff create は成功、exchange は 429。
+- Safari token: XSP `browser="Safari"` 一致で生存、`browser` 欠落で生存、完全 Safari identity で生存、XSP `browser="Chrome"` で +5秒に失効。
+- Desktop Windows token: XSP `browser="Discord Client"` 一致で生存、`browser` 欠落で生存、完全 Desktop identity で生存、XSP `browser="Chrome"` で +5秒に失効（元の issue #954 のシナリオ）。
+- Phoenix Windows token: XSP `browser="Discord Client"` 一致で生存、`browser` 欠落で生存、`browser_user_agent` 変更で生存、XSP `browser="Chrome"` で +5秒に失効。
+- Edge Windows token: XSP `browser="Edge"` 一致で生存、`browser` 欠落で生存、`browser_user_agent` 変更で生存、XSP `browser="Chrome"` で +5秒に失効。
+- Chrome Android token: XSP `browser="Android Chrome"` 一致で生存、`browser` 欠落で生存、`browser_user_agent` 変更で生存、XSP `browser="Chrome"` で +0秒に失効。
+- Discord iOS token: XSP `browser="Discord iOS"` 一致で生存、`browser` 欠落で生存、`browser_user_agent` 変更で生存、XSP `browser="Chrome"` で +5秒に失効。
+- Brave Windows token: XSP `browser="Chrome"` 一致で生存、`browser` 欠落で生存、`browser_user_agent` 変更で生存、XSP `browser="Firefox"` で +20秒に失効。
+- Opera Windows token: XSP `browser="Opera"` 一致で生存、`browser` 欠落で生存、`browser_user_agent` 変更で生存、XSP `browser="Chrome"` で +5秒に失効。
+- Samsung Internet Android token: XSP `browser="Android Chrome"` 一致で生存、`browser` 欠落で生存、`browser_user_agent` 変更で生存、XSP `browser="Chrome"` で +0秒に失効。
+- Firefox Android token: XSP `browser="Android Firefox"` 一致で生存、`browser` 欠落で生存、`browser_user_agent` 変更で生存、XSP `browser="Chrome"` で +0秒に失効。
+- Safari iOS token: XSP `browser="Mobile Safari"` 一致で生存、`browser` 欠落で生存、`browser_user_agent` 変更で生存、XSP `browser="Chrome"` で +0秒に失効。
+- 以前の Chrome 142 chain（セクション 4.4）: Chrome 142 → Desktop → Firefox → Edge → iPhone → Android はすべて成功し、各 token は +20秒で REST 200。
+
+#### 12.3.7 Remote auth、one-time login、logout
+
+- **Remote auth:** WebSocket handshake、nonce proof、`pending_remote_init` fingerprint 確認、mobile `POST /users/@me/remote-auth`（200）、`pending_ticket` 復号、`POST /users/@me/remote-auth/cancel`（204、desktop は `cancel` を受信）はすべて動作しました。`POST /users/@me/remote-auth/finish` は Chrome 159 macOS source token と Android handoff token の両方で `401` code `60003` "Two factor is required for this operation"、`mfa.methods=[{"type":"password"}]` を返しました。
+  - アカウントのパスワード（このテストにのみ使用し、リポジトリには保存していません）で `POST /mfa/finish` に `{"ticket": <mfa.ticket>, "mfa_type": "password", "data": <password>}` を送ると `200` で MFA JWT（`token`、長さ 306）が返り、`__Secure-recent_mfa`、`__dcfduid`、`__sdcfduid`、`_cfuvid` cookie が設定されました。
+  - `X-Discord-MFA-Authorization: <MFA JWT>` を付けて `POST /users/@me/remote-auth/finish` を再試行すると `204` になり、desktop は ticket 付きの `pending_login` を受信しました。
+  - その ticket で `POST /users/@me/remote-auth/login` を呼ぶと `400` で `captcha_key: ["captcha-required"]`、`captcha_service: "hcaptcha"`、`captcha_sitekey`、`captcha_session_id`、`captcha_rqdata`、`captcha_rqtoken` が返りました。Desktop/Chrome の両 identity、MFA cookie/header の有無にかかわらず同じ `400` captcha 応答でした。Remote auth は最終 ticket exchange で hCaptcha にブロックされ、パスワードだけでは captcha を解かずにトークンを発行できません。
+  - **NoneCap による hCaptcha 解決:** NoneCap（`hcaptcha` / `hcaptcha_enterprise`）は live challenge に対して `P1_` token、solver UA、`resp_key` を返しましたが、Discord は token を受け入れませんでした。
+    - Solver UA != client UA → retry は `400` で新しい captcha challenge（`captcha_key: ["captcha-required"]`、新しい `captcha_sitekey`/`captcha_session_id`/`captcha_rqdata`/`captcha_rqtoken`）を返し、ticket はその retry では有効なままでした。
+    - Solver UA == client UA → retry は `404` code `20042` `Invalid remote authentication ticket` を返し、ticket は無効化されました。
+    - 同じ ticket で2回目の captcha 試行に失敗すると `404` code `20042` になりました。
+    - MFA path（`401` 60003 → `/mfa/finish` → `X-Discord-MFA-Authorization` 付き `204`）を完了した flow では、最初の captcha retry まで ticket が有効でした。一方、前の flow で source identity が `__Secure-recent_mfa` を取得した後に `remote-auth/finish` が MFA challenge なしで `204` を返した flow では、captcha retry が `404` になりました。
+    - Ticket は remote-auth WebSocket/desktop 側の IP にバインドされています。login request だけを proxy し WebSocket を proxy しないと `404`、WebSocket と login の両方を proxy すると ticket は有効なまま（`400` 新しい captcha）でした。
+    - NoneCap の `hcaptcha_enterprise` solve は安定した proxy exit IP が必要で、Discord は solve IP に token をバインドします。共有 residential proxy/tunnel（solve と submit が同じ exit IP）でも `400` 新しい captcha または `404` になり、拒否された token の後は NoneCap が `proxy_session_refused` warning を返しました。
+    - 新規 ticket、MFA、最小 header / フル XSP、Desktop Linux/Chrome/Desktop Windows identity、`hcaptcha`/`hcaptcha_enterprise`、`https://discord.com/` で試しましたが、Discord が受け入れる captcha solution なしでは remote auth で token を発行できませんでした。
+  - `POST /auth/sessions/logout` に dummy session hash を送ると `401` code `60003`、`/mfa/finish` は `200`、MFA header 付きで再試行すると `500` code `0`（不正 hash）になりました。実 handoff session hash（`GET /auth/sessions` の `id_hash`）では同じ flow が `204` を返し、handoff token は `401`、source token は `200` のまま、対象 session は `/auth/sessions` から消えました（9 → 8 sessions）。
+- **One-time login:** `POST /auth/one-time-login` に dummy/空/数値 ticket を送ると 400 code `20049` "Invalid one time login ticket"、ticket 欠落/null は 400 code `50035` `BASE_TYPE_REQUIRED`。有効な ticket は MFA なしアカウントの email forgot-password flow から得られるもので、email access なしでは利用できません。
+- **Logout:** handoff token で `POST /auth/logout` → 204、その token は 401 になり、source token は 200 のまま。`POST /auth/sessions/logout` → 401 code `60003` "Two factor is required for this operation"（password method）。パスワードを使うと `/mfa/finish` は 200 になり MFA header でリクエストを elevation できます。dummy session hash では 500 でしたが、実 handoff session hash では 204 を返し、handoff token は 401、source token は 200 のまま、対象 session は `/auth/sessions` から削除されました。
+
+### 12.4 解釈
+
+- この調査で確認されたトークン失効トリガーは、存在する `X-Super-Properties.browser` 値がトークンの source browser 文字列と完全一致しない場合のみです。大文字小文字と空白に敏感で、`""`、非文字列、`null` は失効させます。`browser` key の欠落は無視され、壊れた XSP も無視されます。
+- バインドは UA ではなく XSP `browser` 文字列です。Firefox UA + XSP `browser="Chrome"` は生存し `platform=Chrome` と記録され、XSP `browser` だけを `"Firefox"` に変えると +5秒で失効しました。ただし coherence と anti-abuse の安全性のため、完全な profile を一致させることを引き続き推奨します。
+- その他テストしたもの — UA、`Sec-CH-UA`、`browser_version`、`client_build_number`、launch ID/signature、heartbeat session ID、`browser_user_agent`、XSP `os`、IP 変更、Cookie、fingerprint、installation ID、timezone、locale、fetch metadata、debug/context/routing header、content-type/accept/accept-encoding、auth scheme variant、壊れた XSP、重複 key（最後が有効）、key の大文字小文字 — はトークンを失効させませんでした。
+- Gateway IDENTIFY も同じルールです。`properties.browser` のみが重要で、その他の IDENTIFY field と upgrade header はトークン生存には必須ではありません。`properties` 欠落は op9 INVALID_SESSION を返しますが失効させません。
+- XSP なしの最小 header はどの UA でも安全です。これが `checker_headers()` / `check_token()` の根拠です。
+- Handoff が主な回避策です。Create は source token で（最小 header でも）動作し、target identity で exchange すると target の XSP `browser` に紐づいたトークンが発行されます。Target session は `/auth/sessions` に target の OS/platform で表示されます。Handoff token は single-use、IP bound、短命（15秒/33秒で `TOKEN_EXPIRED` を観測。exchange 直前に新規作成）で、exchange は shared resource（`40062`）により rate limit されます。
+- Remote auth はこのアカウントではパスワードなしの回避策になりません。Finish はアカウントのパスワード（`60003`）を要求します。パスワードを使うと `/mfa/finish` と `remote-auth/finish` は成功（204）しますが、最後の `POST /users/@me/remote-auth/login` は hCaptcha（`400 captcha-required`）を要求します。NoneCap で challenge は解けましたが Discord は token を拒否し（solver UA 不一致 → `400` 新しい captcha、solver UA 一致 → `404` `20042` invalid ticket）、実用上 remote auth はブロックされたままです。One-time login は email ticket が必要です。`/auth/sessions/logout` もパスワードが必要です（MFA elevation は動作し、実 handoff session hash では 204 を返してその session の token のみを失効させます）。`POST /auth/logout` は使用したトークンのみを失効させます。
+- トークン生存は検知されないことと同じではありません。XSP なしの最小 header は anti-abuse システムから credential replay に見える可能性があり、handoff target session は `/auth/sessions` に表示されます。この結果はトークン失効に関するもので、アカウントレベルの enforcement を保証するものではありません。
+
+### 12.5 プロジェクトへの組み込み
+
+- `discord_identity/checker.py` と CLI `check`（セクション 11）が最小安全チェックを実装しています。
+- `create_handoff_token()` に `minimal_headers=True`、`handoff_identity()` に `source_minimal_headers=True` を追加しました。Create request は `checker_headers()`（`X-Super-Properties`、Cookie、fingerprint、client hints、fetch metadata なし）を使い、identity は TLS にのみ使用します。CLI `handoff create|flow` に `--minimal-headers` を追加しました。
+- `tests/test_handoff.py` に最小 header set と CLI flag のテストを追加しました。Python tests は 70（Worker 89）です。
+- このセクションと README/AGENTS の更新で、完全な条件マトリクス、handoff contract、remote auth/one-time login の限界、rate limit 挙動を文書化しました。
+
+### 12.6 制限
+
+- Source token 1件/1アカウント（Chrome 159 macOS）と handoff token のみ。login で取得した cross-browser/cross-OS トークンは未検証。
+- Handoff exchange は Discord の shared resource（`40062`）により長く rate limit されました。最初のフェーズで完全に検証できた target は Chrome 131 Windows、Firefox macOS、Safari macOS、Desktop Windows、Android です。その後 cooldown が明けてから、Phoenix stable/development Windows、Desktop macOS、Edge Windows、Chrome Android、Discord iOS、Brave Windows、Opera Windows、Samsung Internet Android、Firefox Android、Safari iOS も完全に検証しました。以前の Chrome 142 chain（セクション 4.4）では Desktop、Firefox、Edge、iPhone、Android target を検証済みです。
+- Remote auth finish のテストは Chrome 159 macOS source token と Android handoff token で行い、どちらもアカウントのパスワードを要求しました。パスワードを使うと `/mfa/finish` と `remote-auth/finish` は成功（204）しましたが、最後の `remote-auth/login` は Desktop/Chrome の両 identity、MFA cookie/header の有無にかかわらず hCaptcha（`400 captcha-required`）でブロックされました。NoneCap で hCaptcha を解く試みも行いましたが、Discord は token を受け入れませんでした（詳細は 12.3.7）。login で取得した mobile token では異なる可能性がありますが、入手できませんでした。
+- Handoff token の失効は 15秒と 33秒で観測しましたが、exchange が rate limit されていたため正確な TTL は未測定です。
+- Source token は破壊的 probe に使用していません。XSP `browser` の結果は handoff token で確認したもので、login token も同様と期待されますが、失効させての確認はしていません。
+- Anti-abuse/アカウントレベルの enforcement は未検証で、測定したのはトークンの有効性のみです。
+
+---
+
 ## 付録 A: API レスポンス主要フィールド
 
 | Field | 内容 |
@@ -596,3 +901,5 @@ Chrome 148 で取得したトークンを、Chrome 149 の identity で使う／
 - 2026-12-21: 公開 API に TLS 偽装メタデータを追加（`/api/v1/tls/:profile` および identity / properties / profile 詳細レスポンスの `tls`）。バックエンド別ターゲットと推奨バックエンドを返す。Cloudflare Workers は自身の TLS fingerprint を変更できないため、ローカル Python の `create_tls_session()` 用ターゲットを提供する。
 - 2026-12-21: Chrome バージョン差マトリクスを `impit` TLS 偽装で再検証。REST 200、Gateway READY、exact identity は +10秒後も 200、T1〜T9 すべて生存。Chrome 148/149 は `impit` では `chrome142` に対応（`chrome146` なし）。急速な再 IDENTIFY で一時的な Gateway `op9` を観測したが再試行で解消。
 - 2026-12-21: 公開 API とランディングページに全 OS/プラットフォーム対応を追加。`/api/v1/platforms`、`/api/v1/platforms/:platform`（Windows 15、macOS 16、Linux 15、Android 9、iOS 5、計 60）、platform alias（`mac`/`osx`/`darwin`/`win`/`iphone`/`ipad`）、`/api/v1/profiles` の `facets` とフィルタ検証、`/api` の OS 別サンプル、`https://mee.bar/` の `Platforms & OS` セレクタと動的 OS 別 profile ブラウザを実装。Worker テストは 89 件。Worker version `4b2955aa-6cfa-466d-b315-706d19003301` をデプロイ。実 API 検証では全 60 profile × identity/properties/tls = 180 リクエスト失敗 0、全 platform エンドポイント/alias/フィルタ/エラーと Windows/macOS/Linux/Android/iOS の UA 導出が成功。ヘッドレス Chrome で 5 つの OS タブが正しい件数（15/16/15/9/5）を描画し、コンソールエラー 0 を確認。
+- 2026-12-23: トークン失効条件の調査（セクション11）を追加。Chrome 159 macOS トークンは `X-Super-Properties` なしの最小 Chrome 131 Windows チェッカーで生存。handoff token を使った対照実験では、XSP `browser` の不一致（`""` を含む）が数秒以内に失効させ（REST は 200 を返した後、Gateway IDENTIFY は READY を返した直後）、UA/client hints/version/build/launch signature/XSP `os`/IP 単独の不一致では失効しませんでした。`discord_identity/checker.py`、CLI `check`、`tests/test_checker.py`、ドキュメントを追加。Python tests 68、Worker tests 89。
+- 2026-12-23/24: 失効条件・回避策の網羅調査（セクション12）を追加。XSP `browser` の完全一致ルールを Chrome/Firefox/Safari/Desktop/Phoenix/Edge/Brave/Opera/Samsung Internet/Android/iOS handoff token で確認（大文字小文字/空白/非文字列/null/空文字は失効、欠落/壊れた XSP は無視、重複 key は最後が有効）。最小 header は20以上の UA で生存。Gateway IDENTIFY は `properties.browser` のみをチェック。REST endpoint/header/auth variant は生存。Handoff target の Chrome 131 Windows、Firefox macOS、Safari macOS、Desktop Windows、Android、Phoenix stable/development Windows、Desktop macOS、Edge Windows、Chrome Android、Discord iOS、Brave Windows、Opera Windows、Samsung Internet Android、Firefox Android、Safari iOS を REST + Gateway READY + session `client_info` で検証。Firefox UA + XSP `browser="Chrome"` のハイブリッドは生存し `platform=Chrome` と記録され、バインドが UA ではなく XSP `browser` であることを確認。Handoff token は single-use、IP bound、短命（15秒/33秒で `TOKEN_EXPIRED` を観測）、exchange は shared resource rate limit（`40062`）。Remote auth finish は Android handoff token でもアカウントのパスワード（`60003`）が必要。パスワードを使うと `/mfa/finish` と `remote-auth/finish` は成功（204）するが、最後の `remote-auth/login` は hCaptcha（`400 captcha-required`）でブロックされる。NoneCap で challenge は解けたが Discord は token を拒否（solver UA 不一致 → `400` 新しい captcha、solver UA 一致 → `404` `20042` invalid ticket）。One-time login は email ticket が必要（`20049`）。`POST /auth/logout` はそのトークンのみを失効。`POST /auth/sessions/logout` はパスワードが必要で、実 handoff session hash では `204` を返し source は `200` のまま。Handoff create に `minimal_headers` option、CLI に `--minimal-headers` flag を追加。README/AGENTS/REPORT を更新。Python tests 70、Worker tests 89。

@@ -49,6 +49,10 @@ python3 -m discord_identity headers chrome-windows --token "$DISCORD_TOKEN"
 # Tokens are redacted by default. Use --show-token only when needed.
 python3 -m discord_identity headers discord-phoenix-development-windows --token "$DISCORD_TOKEN" --show-token
 
+# Safe token check with minimal headers (no X-Super-Properties; token is never printed)
+python3 -m discord_identity check --token "$DISCORD_TOKEN" --confirm-live
+python3 -m discord_identity check --token "$DISCORD_TOKEN" --confirm-live --json
+
 # REST-only handoff (live execution requires --confirm-live; tokens are redacted by default)
 python3 -m discord_identity handoff create chrome-windows --token "$DISCORD_TOKEN" --confirm-live
 python3 -m discord_identity handoff exchange discord-desktop-stable-windows \
@@ -291,6 +295,39 @@ A public, **API-key-free and Discord-token-free** identity/properties API is imp
 - Verification: `cd worker && npm test` runs **89 tests** (all 60 profiles Python parity + all 60 UA round-trips + API/platform/UA/XSP/TLS tests).
 - See `worker/README.md` for examples and limitations, and [REPORT.md](REPORT.md) for the detailed verification report.
 
+### 9. Safe token checker (`check` / `check_token()`)
+
+`check_token()` performs a single `GET /users/@me` with the minimal header set observed to leave a token alive: `Authorization`, `Accept`, `Accept-Language`, `User-Agent`, `X-Discord-Locale`, `X-Debug-Options`, and `Content-Type`. It deliberately omits `X-Super-Properties`, cookies, `X-Fingerprint`, client hints, and `Origin`/`Referer`/`Sec-Fetch-*`.
+
+Why: a probe that sends `X-Super-Properties` with a mismatched `browser` field returns `200` and then invalidates the token within seconds (REST: about 5 seconds; Gateway IDENTIFY: immediately after READY). A minimal checker without `X-Super-Properties` does not trigger that check. The checker never prints or returns the token.
+
+```bash
+python3 -m discord_identity check --token "$DISCORD_TOKEN" --confirm-live
+python3 -m discord_identity check --token "$DISCORD_TOKEN" --confirm-live --json
+```
+
+```python
+from discord_identity import check_token
+
+result = check_token(token)
+print(result.status, result.ok, result.user.get("username"))
+```
+
+See [REPORT.md](REPORT.md) section 11 for the full condition matrix and caveats.
+
+### 9.1 Token invalidation conditions (live-verified)
+
+- **Only confirmed invalidation trigger:** a present `X-Super-Properties.browser` value that is not exactly the token's source browser string. Matching is case-sensitive and whitespace-sensitive; `""`, `"chrome"`, `"Chrome "`, `"Firefox"`, `"Discord Client"`, `null`, and non-strings all invalidate within seconds. A missing `browser` key is ignored, and malformed XSP is ignored.
+- **Safe (did not invalidate):** UA, `Sec-CH-UA`, `browser_version`, `client_build_number`, launch ID/signature, heartbeat session ID, `browser_user_agent`, XSP `os`, IP change, cookies, fingerprint, installation ID, timezone, locale, fetch metadata, debug/context/routing headers, content-type/accept/accept-encoding, auth scheme variants, and duplicate JSON keys (last wins; only the final `browser` value matters). Minimal headers with no XSP are safe with any UA.
+- **Binding is XSP `browser`, not UA:** a Firefox UA + XSP `browser="Chrome"` handoff token survived and `/auth/sessions` recorded `platform=Chrome`; changing only the XSP `browser` to `"Firefox"` invalidated it at +5s. Matching the full profile is still recommended for coherence and anti-abuse safety.
+- **Gateway IDENTIFY:** only `properties.browser` matters. `properties={}` or `{"browser":"Chrome"}` reaches READY and survives; missing `properties` returns op9 INVALID_SESSION but survives; all other IDENTIFY fields and upgrade headers are optional for token survival.
+- **Handoff:** create works with the source token or minimal headers; exchange mints a token bound to the target's XSP `browser` and records the target OS/platform in `/auth/sessions`. Handoff tokens are single-use, IP-bound, and short-lived (observed `TOKEN_EXPIRED` at 15s and 33s; create a fresh token immediately before exchange); exchange is rate-limited by a shared Discord resource (`429` code `40062`). Verified targets: Chrome 131 Windows, Firefox macOS, Safari macOS, Desktop Windows, Android, Phoenix stable/development Windows, Desktop macOS, Edge Windows, Chrome Android, Discord iOS, Brave Windows, Opera Windows, Samsung Internet Android, Firefox Android, Safari iOS (plus the earlier Chrome 142 Desktop/Firefox/Edge/iPhone/Android chain).
+- **Remote auth:** handshake and `pending_ticket` work, but `POST /users/@me/remote-auth/finish` required the account password (`401` code `60003`) even with an Android handoff token. With the password, `POST /mfa/finish` (`mfa_type: "password"`) and `remote-auth/finish` with `X-Discord-MFA-Authorization` succeed (`204`), but the final `POST /users/@me/remote-auth/login` returns `400 captcha-required` (hCaptcha) for Desktop and Chrome identities, with and without MFA cookies/header. NoneCap (`hcaptcha`/`hcaptcha_enterprise`) solved the live challenge and returned `P1_` tokens, solver UA, and `resp_key`, but Discord rejected them: solver UA != client UA → `400` new captcha (ticket still valid for that retry); solver UA == client UA → `404` code `20042` `Invalid remote authentication ticket` (ticket invalidated). Flows that completed the MFA path kept the ticket valid for the first captcha retry; flows where `finish` returned `204` without an MFA challenge returned `404` on retry. The ticket is bound to the remote-auth WebSocket/desktop IP: proxying only the login returned `404`, while proxying both kept the ticket valid. NoneCap enterprise solves require a stable proxy exit IP; shared residential proxy/tunnel attempts still returned `400`/`404`. Cancel works (`204`).
+- **One-time login:** requires an email forgot-password ticket; invalid tickets return `400` code `20049`.
+- **Logout:** `POST /auth/logout` invalidates only the token used. `POST /auth/sessions/logout` requires the account password (`60003`); with MFA elevation (`/mfa/finish` + `X-Discord-MFA-Authorization`), a real handoff-session hash returns `204` and invalidates only that session's token (source stays `200`; dummy hash returns `500`).
+
+See [REPORT.md](REPORT.md) section 12 for the full matrix, targets, and limitations.
+
 ## TLS impersonation backends
 
 `create_tls_session(identity, backend="auto")` selects a requests-like session whose TLS/HTTP2 fingerprint matches the profile. `auto` prefers `impit` when it supports the profile, then `curl_cffi`, `wreq`, `primp`, `rnet`, and `tls_client`.
@@ -391,6 +428,18 @@ print(result.user, bool(result.cookies))
 
 `handoff_identity()` creates the handoff with the source identity and exchanges it with the target identity. Only run live token verification with a disposable account and explicit approval. When overriding a browser version on an existing profile, `get_profile()` recomputes matching `client_hints` and `tls_impersonate`; explicit overrides are preserved.
 
+### Safe token check
+
+```python
+from discord_identity import check_token, checker_headers
+
+headers = checker_headers(token)
+result = check_token(token)
+print(result.status, result.ok, result.user.get("username"))
+```
+
+`checker_headers()` returns only `Authorization`, `Accept`, `Accept-Language`, `User-Agent`, `X-Discord-Locale`, `X-Debug-Options`, and `Content-Type`. It does not include `X-Super-Properties`, so it cannot trigger the XSP `browser` mismatch invalidation. `check_token()` returns a `TokenCheckResult` and never stores or prints the token.
+
 ## Stability rules and known pitfalls
 
 1. **Use the matching profile.**
@@ -403,7 +452,7 @@ print(result.user, bool(result.cookies))
    - Phoenix token → `discord-phoenix-*`
    - Android app token → `discord-android*`
    - iOS app token → `discord-ios*`
-2. **Do not probe a fresh token with another client.** A single wrong-UA `/users/@me` request can invalidate it.
+2. **Do not probe a fresh token with another client's full identity.** A mismatched `X-Super-Properties` `browser` field (including an empty string) invalidates the token within seconds even though the probe returns `200`. A minimal checker without `X-Super-Properties` (see `check_token()`) did not invalidate the token in testing; UA, client-hints, browser-version, build-number, launch-signature, and XSP `os` mismatches alone did not either. Never send a mismatched XSP `browser`.
 3. **Do not mix desktop tokens and web identities.**
 4. **Mobile version codes matter.**
    - Android UA and `client_build_number` must both equal the versionCode (e.g. `316011`).
@@ -425,8 +474,12 @@ print(result.user, bool(result.cookies))
 11. **Token safety in CLI.**
     - `headers` redacts `Authorization` and IDENTIFY token by default.
     - `science` redacts the analytics token by default.
+    - `check` never prints the token.
 12. **No authenticated tests by default.**
     - Never run live token tests unless explicitly requested and constrained.
+13. **Use the minimal checker for safe validation.**
+    - `check_token()` / `check` sends no `X-Super-Properties`, cookies, fingerprint, client hints, or browser fetch metadata.
+    - A full-identity probe must use the exact source profile; a mismatched XSP `browser` is the confirmed invalidation trigger.
 
 ## Related GitHub issues and error reports
 
@@ -483,13 +536,15 @@ print(result.user, bool(result.cookies))
 
 Unit tests and public bootstrap checks use no Discord user token. The handoff E2E checks below used disposable verification tokens only.
 
-- `python3 -m unittest discover -s tests -v`: **54 tests passed**
-- `cd worker && npm test`: **88 tests passed** (all 60 profiles Python parity + UA round-trip + API/UA/XSP/TLS tests)
+- `python3 -m unittest discover -s tests -v`: **70 tests passed**
+- `cd worker && npm test`: **89 tests passed** (all 60 profiles Python parity + UA round-trip + API/UA/XSP/TLS tests)
 - 9-token Chrome 142 matrix (all same UA): 8/9 source tokens alive; all 8 live accounts completed same-profile / 5-hop handoff chains; source Gateway READY 8/8. Edge/Android target Gateway `op9` and `/auth/handoff/exchange` `429` (`retry_after` ~3595.758s) are documented in [REPORT.md](REPORT.md).
 - Follow-up after the rate limit reset (same Chrome 142 tokens): T1–T9 all REST 200; fresh direct Edge and Android handoffs both reached Gateway READY; Edge/Android targets and sources returned REST 200 at +20s/+60s; handoff token reuse returned `429` (`retry_after` 1.451s, then 3596.615s), not `400 TOKEN_INVALID`.
 - Live arbitrary UA/XSP API verification on `https://mee.bar/api`: **981 checks, 0 failures** (60 explicit profiles, 27 derived profiles, 10 custom UAs, XSP overrides, token/cookie rejection).
 - TLS backend verification: `curl_cffi`, `impit`, `primp`, `rnet`, `wreq`, and `tls_client` all completed HTTP/2 requests; Chrome 142 matched JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd` across the backends; `bootstrap_identity()` with `impit` succeeded.
 - Chrome version drift verification (2026-12-21): Chrome 142 tokens used with Chrome 143/149 identities and a handoff-minted Chrome 148 token used with Chrome 149 identity all returned REST 200 and Gateway READY; exact source/target identities remained REST 200 at +10s. Re-running the same matrix with `impit` TLS impersonation gave the same result (note Chrome 148/149 map to `chrome142` under `impit`). Details in [REPORT.md](REPORT.md).
+- Token invalidation condition verification (2026-12-23): a Chrome 159 macOS token survived a minimal Chrome 131 Windows checker without `X-Super-Properties`; controlled handoff-token probes showed XSP `browser` mismatch (including `""`) invalidates within seconds (REST returns 200 first; Gateway IDENTIFY returns READY first), while UA/client-hints/version/build/launch-signature/XSP `os`/IP-only mismatches did not. Details in [REPORT.md](REPORT.md) section 11.
+- Exhaustive invalidation/workaround verification (2026-12-23/24): XSP `browser` exact-match rule confirmed across Chrome, Firefox, Safari, Desktop, Phoenix, Edge, Brave, Opera, Samsung Internet, Android, and iOS handoff tokens (case/whitespace/non-string/null/empty invalidate; missing/malformed XSP ignored; duplicate keys last-wins); minimal headers survived with 20+ UAs; Gateway IDENTIFY only checks `properties.browser`; REST endpoints/header/auth variants survived; handoff targets Chrome 131 Windows, Firefox macOS, Safari macOS, Desktop Windows, Android, Phoenix stable/development Windows, Desktop macOS, Edge Windows, Chrome Android, Discord iOS, Brave Windows, Opera Windows, Samsung Internet Android, Firefox Android, and Safari iOS verified with REST + Gateway READY + session `client_info`; hybrid Firefox UA + XSP `browser="Chrome"` survived and recorded `platform=Chrome`, confirming the binding is XSP `browser` not UA; handoff tokens are single-use, IP-bound, short-lived (observed `TOKEN_EXPIRED` at 15s/33s), and exchange is shared-resource rate-limited (`40062`); remote auth finish requires the account password (`60003`) even with an Android handoff token; with the password, `/mfa/finish` and `remote-auth/finish` succeed (204) but the final `remote-auth/login` is blocked by hCaptcha (`400 captcha-required`); NoneCap solved the challenge but Discord rejected the tokens (solver UA mismatch → `400` new captcha; solver UA match → `404` `20042` invalid ticket); one-time login requires an email ticket (`20049`); `POST /auth/logout` invalidates only that token; `POST /auth/sessions/logout` requires the password and a real handoff-session hash returns `204` (source stays `200`). Details in [REPORT.md](REPORT.md) section 12.
 - `cordapi.dolfi.es` GET/POST: build 698700, full properties returned
 - `api.sockets.lol/discord/build`, `/discord/scraped`, `/browsers`: success
 - Web bootstrap:
@@ -755,11 +810,11 @@ Static analysis of the Phoenix Development 2.0.101991 `DiscordDevelopment.exe`:
 - `/experiments` lacked `X-Context-Properties` → added `base64({"location":"Login"})`.
 - QoS heartbeat default was 27 from older `discord.py-self`; current web JS uses 32 → default updated to 32.
 - Render asset sampling initially selected only JS because CSS links appear later in `/app`; selection now reserves a CSS subset.
-- Test count evolved from 13 initial tests to 23/24/25, then 26, 39, and finally 54 tests as provider, render, science, Phoenix, QoS, READY, CLI, handoff, profile-override, and TLS backend mapping/selection/session cases were added.
+- Test count evolved from 13 initial tests to 23/24/25, then 26, 39, 54, 68, and finally 70 tests as provider, render, science, Phoenix, QoS, READY, CLI, handoff, profile-override, TLS backend mapping/selection/session, safe token checker, and handoff minimal-header cases were added.
 
 ### F. Verification history
 
-- Unit/mock tests: 54 passing (identity catalog, headers/cookies/fingerprint, Gateway IDENTIFY, heartbeat rotation, experiments, refresh fallbacks, cordapi warm-up retry, sockets merge, Safari sockets fallback, GLOBAL_ENV parse, READY metadata, Phoenix verified identity, QoS ver32, render metrics sample, science startup sequence, bootstrap mock, CLI redaction, handoff create/exchange/flow, errors, cookies, CLI redaction, profile override hints/TLS recomputation, TLS backend mapping/selection/session normalization).
+- Unit/mock tests: 70 passing (identity catalog, headers/cookies/fingerprint, Gateway IDENTIFY, heartbeat rotation, experiments, refresh fallbacks, cordapi warm-up retry, sockets merge, Safari sockets fallback, GLOBAL_ENV parse, READY metadata, Phoenix verified identity, QoS ver32, render metrics sample, science startup sequence, bootstrap mock, CLI redaction, handoff create/exchange/flow, errors, cookies, CLI redaction, handoff minimal-header create and CLI flag, profile override hints/TLS recomputation, TLS backend mapping/selection/session normalization, minimal checker headers/redaction/CLI, and non-empty XSP `browser` for all profiles).
 - Public live E2E (no token): cordapi GET/POST, sockets `/discord/build` `/discord/scraped` `/browsers`, `/app` GLOBAL_ENV, login cookies, `/experiments`, `/apex/experiments`, render metrics (120 assets; compressed 5,015,045 / uncompressed 18,472,419 bytes), Web/Phoenix/Electron Development profile generation, Gateway HELLO op10 (heartbeat 41250) without IDENTIFY.
 - Handoff unauthenticated probes (no token): exchange `TOKEN_INVALID` / `BASE_TYPE_REQUIRED` / `CONTENT_TYPE_INVALID`, create `401`/`0`, response cookies, and exchange ignoring `Authorization` were verified.
 - Handoff authenticated E2E (2026-12-21, verification Chrome 142 token; not stored/logged): same-profile Chrome 142 handoff, Chrome 142 → Desktop handoff, Desktop Gateway READY (op10 heartbeat 41250), Desktop/source REST 200 at +20s/+40s, and a new Discord Client session in `/auth/sessions` were verified. A chained run also verified `Chrome 142 → Desktop → Firefox → Edge → iPhone → Android` with all six tokens REST 200 at +20s and Firefox/Edge/Discord iOS/Discord Android sessions.

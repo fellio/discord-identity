@@ -49,6 +49,10 @@ python3 -m discord_identity headers chrome-windows --token "$DISCORD_TOKEN"
 # トークンはデフォルトで伏せ字。必要な場合のみ --show-token
 python3 -m discord_identity headers discord-phoenix-development-windows --token "$DISCORD_TOKEN" --show-token
 
+# 最小ヘッダーでの安全なトークンチェック（X-Super-Properties なし、トークンは出力しない）
+python3 -m discord_identity check --token "$DISCORD_TOKEN" --confirm-live
+python3 -m discord_identity check --token "$DISCORD_TOKEN" --confirm-live --json
+
 # REST のみの handoff（ライブ実行は --confirm-live 必須、トークンはデフォルト伏せ字）
 python3 -m discord_identity handoff create chrome-windows --token "$DISCORD_TOKEN" --confirm-live
 python3 -m discord_identity handoff exchange discord-desktop-stable-windows \
@@ -291,6 +295,39 @@ HTTP レスポンスは gzip/deflate/zstd をデコードします。urllib 経�
 - 検証: `cd worker && npm test` で **89 tests**（全60 profile の Python パリティ + 全60 profile の UA round-trip + API/platform/UA/XSP/TLS テスト）。
 - 詳細・レスポンス例・制限は `worker/README.ja.md`、検証の詳細レポートは [REPORT.ja.md](REPORT.ja.md) を参照してください。
 
+### 9. 安全なトークンチェッカー（`check` / `check_token()`）
+
+`check_token()` は、トークンを失効させずに生存確認できた最小ヘッダーセット（`Authorization`、`Accept`、`Accept-Language`、`User-Agent`、`X-Discord-Locale`、`X-Debug-Options`、`Content-Type`）で `GET /users/@me` を1回だけ実行します。`X-Super-Properties`、Cookie、`X-Fingerprint`、client hints、`Origin`/`Referer`/`Sec-Fetch-*` は意図的に送りません。
+
+理由: `X-Super-Properties` の `browser` フィールドが取得元と異なる probe は `200` を返した後、数秒以内にトークンを失効させます（REST は約5秒、Gateway IDENTIFY は READY 直後）。`X-Super-Properties` を送らない最小チェッカーはこのチェックを発動させません。チェッカーはトークンを出力・返却しません。
+
+```bash
+python3 -m discord_identity check --token "$DISCORD_TOKEN" --confirm-live
+python3 -m discord_identity check --token "$DISCORD_TOKEN" --confirm-live --json
+```
+
+```python
+from discord_identity import check_token
+
+result = check_token(token)
+print(result.status, result.ok, result.user.get("username"))
+```
+
+条件マトリクスと注意点は [REPORT.ja.md](REPORT.ja.md) のセクション11を参照してください。
+
+### 9.1 トークン失効条件（実測）
+
+- **確認された唯一の失効トリガー:** 存在する `X-Super-Properties.browser` 値がトークンの source browser 文字列と完全一致しない場合。大文字小文字と空白に敏感で、`""`、`"chrome"`、`"Chrome "`、`"Firefox"`、`"Discord Client"`、`null`、非文字列はすべて数秒以内に失効させます。`browser` key の欠落は無視され、壊れた XSP も無視されます。
+- **安全（失効しなかった）:** UA、`Sec-CH-UA`、`browser_version`、`client_build_number`、launch ID/signature、heartbeat session ID、`browser_user_agent`、XSP `os`、IP 変更、Cookie、fingerprint、installation ID、timezone、locale、fetch metadata、debug/context/routing header、content-type/accept/accept-encoding、auth scheme variant、重複 JSON key（最後が有効で、最終的な `browser` 値のみが重要）。XSP なしの最小 header はどの UA でも安全です。
+- **バインドは UA ではなく XSP `browser`:** Firefox UA + XSP `browser="Chrome"` の handoff token は生存し、`/auth/sessions` は `platform=Chrome` と記録しました。XSP `browser` だけを `"Firefox"` に変えると +5秒で失効しました。coherence と anti-abuse の安全性のため、完全な profile を一致させることを引き続き推奨します。
+- **Gateway IDENTIFY:** `properties.browser` のみが重要です。`properties={}` や `{"browser":"Chrome"}` は READY で生存、`properties` 欠落は op9 INVALID_SESSION だが生存、その他の IDENTIFY field と upgrade header はトークン生存には必須ではありません。
+- **Handoff:** create は source token でも最小 header でも動作し、exchange は target の XSP `browser` に紐づいたトークンを発行し、`/auth/sessions` に target の OS/platform を記録します。Handoff token は single-use、IP bound、短命（15秒/33秒で `TOKEN_EXPIRED` を観測。exchange 直前に新規作成）で、exchange は Discord の shared resource により rate limit（`429` code `40062`）されます。検証済み target: Chrome 131 Windows、Firefox macOS、Safari macOS、Desktop Windows、Android、Phoenix stable/development Windows、Desktop macOS、Edge Windows、Chrome Android、Discord iOS、Brave Windows、Opera Windows、Samsung Internet Android、Firefox Android、Safari iOS（加えて以前の Chrome 142 Desktop/Firefox/Edge/iPhone/Android chain）。
+- **Remote auth:** handshake と `pending_ticket` は動作しますが、`POST /users/@me/remote-auth/finish` は Android handoff token でもアカウントのパスワード（`401` code `60003`）を要求しました。パスワードを使うと `POST /mfa/finish`（`mfa_type: "password"`）と `X-Discord-MFA-Authorization` 付きの `remote-auth/finish` は成功（`204`）しますが、最後の `POST /users/@me/remote-auth/login` は Desktop/Chrome の両 identity、MFA cookie/header の有無にかかわらず `400 captcha-required`（hCaptcha）を返します。NoneCap（`hcaptcha`/`hcaptcha_enterprise`）は live challenge を解き `P1_` token、solver UA、`resp_key` を返しましたが、Discord は拒否しました：solver UA != client UA → `400` 新しい captcha（その retry では ticket 有効）、solver UA == client UA → `404` code `20042` `Invalid remote authentication ticket`（ticket 無効化）。MFA path を完了した flow では最初の captcha retry まで ticket が有効でしたが、`finish` が MFA challenge なしで `204` を返した flow では retry が `404` になりました。Ticket は remote-auth WebSocket/desktop 側の IP にバインドされ、login だけを proxy すると `404`、両方を proxy すると有効なままでした。NoneCap の enterprise solve は安定した proxy exit IP が必要で、共有 residential proxy/tunnel でも `400`/`404` になりました。Cancel は動作します（`204`）。
+- **One-time login:** email の forgot-password ticket が必要で、不正 ticket は `400` code `20049` を返します。
+- **Logout:** `POST /auth/logout` は使用したトークンのみを失効させます。`POST /auth/sessions/logout` はアカウントのパスワード（`60003`）が必要です。MFA elevation（`/mfa/finish` + `X-Discord-MFA-Authorization`）付きで実 handoff session hash を送ると `204` を返し、その session の token のみを失効させます（source は `200` のまま、dummy hash は `500`）。
+
+完全なマトリクス、target、制限は [REPORT.ja.md](REPORT.ja.md) セクション12を参照してください。
+
 ## TLS 偽装バックエンド
 
 `create_tls_session(identity, backend="auto")` は、profile に合った TLS/HTTP2 フィンガープリントの requests 風セッションを返します。`auto` は対応する profile で `impit` を優先し、次に `curl_cffi`、`wreq`、`primp`、`rnet`、`tls_client` の順にフォールバックします。
@@ -391,6 +428,18 @@ print(result.user, bool(result.cookies))
 
 `handoff_identity()` は source で `/auth/handoff` を作成し、target の identity で `/auth/handoff/exchange` を実行します。実トークンを使うライブ検証は、使い捨てアカウントで明示的に許可された場合のみ行ってください。既存 profile のブラウザバージョンを上書きする場合、`get_profile()` は対応する `client_hints` と `tls_impersonate` を自動再計算します（明示指定した値は優先されます）。
 
+### 安全なトークンチェック
+
+```python
+from discord_identity import check_token, checker_headers
+
+headers = checker_headers(token)
+result = check_token(token)
+print(result.status, result.ok, result.user.get("username"))
+```
+
+`checker_headers()` は `Authorization`、`Accept`、`Accept-Language`、`User-Agent`、`X-Discord-Locale`、`X-Debug-Options`、`Content-Type` のみを返します。`X-Super-Properties` を含まないため、XSP `browser` 不一致による失効を発動しません。`check_token()` は `TokenCheckResult` を返し、トークンを保存・出力しません。
+
 ## 安定性ルールと既知の罠
 
 1. **取得元に一致するプロファイルを使う。**
@@ -403,7 +452,7 @@ print(result.user, bool(result.cookies))
    - Phoenix トークン → `discord-phoenix-*`
    - Android app トークン → `discord-android*`
    - iOS app トークン → `discord-ios*`
-2. **新規トークンを別クライアントで probe しない。** 1回の誤った UA の `/users/@me` で失効することがあります。
+2. **新規トークンを別クライアントの完全な identity で probe しない。** `X-Super-Properties` の `browser` フィールドが取得元と異なる（空文字列を含む）と、probe 自体は `200` を返しても数秒以内にトークンが失効します。`X-Super-Properties` を送らない最小チェッカー（`check_token()`）では失効せず、UA・client hints・browser version・build number・launch signature・XSP `os` の単独不一致でも失効しませんでした。XSP `browser` の不一致は絶対に送らないでください。
 3. **Desktop トークンと Web identity を混ぜない。**
 4. **Mobile のバージョンコードは重要。**
    - Android UA と `client_build_number` は versionCode（例: `316011`）に一致させる
@@ -425,8 +474,12 @@ print(result.user, bool(result.cookies))
 11. **CLI のトークン保護。**
     - `headers` は `Authorization` と IDENTIFY token をデフォルトで伏せ字にする
     - `science` は analytics token をデフォルトで伏せ字にする
+    - `check` はトークンを出力しない
 12. **デフォルトで認証テストを実行しない。**
     - 明示的に依頼され、範囲を限定された場合以外、実トークンテストを実行しない
+13. **安全な検証には最小チェッカーを使う。**
+    - `check_token()` / `check` は `X-Super-Properties`、Cookie、fingerprint、client hints、browser fetch metadata を送らない
+    - 完全な identity で probe する場合は取得元と完全一致させる。XSP `browser` の不一致が確認済みの失効トリガー
 
 ## 関連する GitHub issue とエラー報告
 
@@ -487,13 +540,15 @@ print(result.user, bool(result.cookies))
 
 単体テストと公開 bootstrap 検証では Discord のユーザートークンを使用していません。以下の handoff E2E 検証は、使い捨ての検証用トークンのみを使用しています。
 
-- `python3 -m unittest discover -s tests -v`: **54 tests passed**
-- `cd worker && npm test`: **88 tests passed**（全60 profile の Python パリティ + UA round-trip + API/UA/XSP/TLS テスト）
+- `python3 -m unittest discover -s tests -v`: **70 tests passed**
+- `cd worker && npm test`: **89 tests passed**（全60 profile の Python パリティ + UA round-trip + API/UA/XSP/TLS テスト）
 - 9トークン Chrome 142 マトリクス（全トークン同一 UA）: 9件中8件が生存、生存8アカウントすべてで same-profile / 5ホップ連鎖 handoff 成功、source Gateway READY 8/8。Edge / Android ターゲットの Gateway `op9` と `/auth/handoff/exchange` の `429`（`retry_after` 約3595.758秒）は [REPORT.ja.md](REPORT.ja.md) に記載。
 - レート制限解除後の追検証（同じ Chrome 142 トークン）: T1〜T9 すべて REST 200、Edge / Android への新規直接 handoff は両方とも Gateway READY、Edge / Android の target / source は +20秒/+60秒とも REST 200、handoff token 再利用は `400 TOKEN_INVALID` ではなく `429`（`retry_after` 1.451秒、その後 3596.615秒）。
 - `https://mee.bar/api` の任意 UA / XSP 実 API 検証: **981 チェック、失敗 0**（60 profile 明示、27 派生、10 カスタム UA、XSP 上書き、token/Cookie 拒否）。
 - TLS バックエンド検証: `curl_cffi`、`impit`、`primp`、`rnet`、`wreq`、`tls_client` すべてが HTTP/2 リクエストに成功。Chrome 142 は全バックエンドで JA4 `t13d1516h2_8daaf6152771_d8a2da3f94cd` に一致。`impit` での `bootstrap_identity()` も成功。
 - Chrome バージョン差検証（2026-12-21）: Chrome 142 token を Chrome 143/149 identity で使用したケースと、handoff で作成した Chrome 148 token を Chrome 149 identity で使用したケースはすべて REST 200 / Gateway READY。exact source/target identity も +10秒後まで REST 200。同じマトリクスを `impit` TLS 偽装でも再検証し、同結果でした（Chrome 148/149 は `impit` では `chrome142` に対応）。詳細は [REPORT.ja.md](REPORT.ja.md)。
+- トークン失効条件検証（2026-12-23）: Chrome 159 macOS token は `X-Super-Properties` なしの最小 Chrome 131 Windows チェッカーで生存。handoff token を使った対照実験では XSP `browser` の不一致（`""` を含む）が数秒以内に失効させ（REST は 200 を返した後、Gateway IDENTIFY は READY を返した直後）、UA/client hints/version/build/launch signature/XSP `os`/IP 単独の不一致では失効しませんでした。詳細は [REPORT.ja.md](REPORT.ja.md) セクション11。
+- 失効条件・回避策の網羅検証（2026-12-23/24）: XSP `browser` の完全一致ルールを Chrome/Firefox/Safari/Desktop/Phoenix/Edge/Brave/Opera/Samsung Internet/Android/iOS handoff token で確認（大文字小文字/空白/非文字列/null/空文字は失効、欠落/壊れた XSP は無視、重複 key は最後が有効）。最小 header は20以上の UA で生存。Gateway IDENTIFY は `properties.browser` のみをチェック。REST endpoint/header/auth variant は生存。Handoff target の Chrome 131 Windows、Firefox macOS、Safari macOS、Desktop Windows、Android、Phoenix stable/development Windows、Desktop macOS、Edge Windows、Chrome Android、Discord iOS、Brave Windows、Opera Windows、Samsung Internet Android、Firefox Android、Safari iOS を REST + Gateway READY + session `client_info` で検証。Firefox UA + XSP `browser="Chrome"` のハイブリッドは生存し `platform=Chrome` と記録され、バインドが UA ではなく XSP `browser` であることを確認。Handoff token は single-use、IP bound、短命（15秒/33秒で `TOKEN_EXPIRED` を観測）、exchange は shared resource rate limit（`40062`）。Remote auth finish は Android handoff token でもアカウントのパスワード（`60003`）が必要。パスワードを使うと `/mfa/finish` と `remote-auth/finish` は成功（204）するが、最後の `remote-auth/login` は hCaptcha（`400 captcha-required`）でブロックされる。NoneCap で challenge は解けたが Discord は token を拒否（solver UA 不一致 → `400` 新しい captcha、solver UA 一致 → `404` `20042` invalid ticket）。One-time login は email ticket が必要（`20049`）。`POST /auth/logout` はそのトークンのみを失効。`POST /auth/sessions/logout` はパスワードが必要で、実 handoff session hash では `204` を返し source は `200` のまま。詳細は [REPORT.ja.md](REPORT.ja.md) セクション12。
 - `cordapi.dolfi.es` GET/POST: build 698700、完全な properties を取得
 - `api.sockets.lol/discord/build`、`/discord/scraped`、`/browsers`: 成功
 - Web bootstrap:

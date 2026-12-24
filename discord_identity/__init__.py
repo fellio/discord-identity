@@ -5,6 +5,12 @@ PTB, Canary, Development and experimental Phoenix), and mobile apps/browsers.
 See README.md and https://github.com/dolfies/discord.py-self/issues/954.
 """
 from .catalog import ALIASES, PROFILES, get_profile, list_profiles
+from .checker import (
+    DEFAULT_CHECKER_USER_AGENT,
+    TokenCheckResult,
+    check_token,
+    checker_headers,
+)
 from .detect import detect_all, detect_browser_version, detect_desktop_version
 from .fetch import (
     fetch_chrome_version,
@@ -76,6 +82,7 @@ __all__ = [
     "BootstrapResult",
     "CLIENT_MOD_BITS",
     "ClientUUID",
+    "DEFAULT_CHECKER_USER_AGENT",
     "DiscordEnvironment",
     "HandoffError",
     "HandoffResult",
@@ -92,7 +99,10 @@ __all__ = [
     "TLSBackendTarget",
     "TLSResponse",
     "TLSSession",
+    "TokenCheckResult",
     "bootstrap_identity",
+    "check_token",
+    "checker_headers",
     "chromium_brand_versions",
     "chromium_client_hints",
     "create_curl_session",

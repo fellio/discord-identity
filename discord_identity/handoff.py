@@ -9,6 +9,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional
 
+from .checker import checker_headers
 from .identity import Identity
 from .properties import compact_json
 from .providers import URLLIB_ACCEPT_ENCODING, decode_body, read_urllib_body
@@ -320,16 +321,20 @@ def create_handoff_token(
     retries: int = 2,
     sleep: Callable[[float], None] = time.sleep,
     api_base: str = DISCORD_API_BASE,
+    minimal_headers: bool = False,
 ) -> HandoffToken:
     if not auth_token:
         raise ValueError("auth_token is required to create a handoff token")
     handoff_key = key or str(uuid.uuid4())
-    headers = identity.rest_headers(
-        auth_token,
-        include_cookies=True,
-        include_fingerprint=True,
-        json_body=True,
-    )
+    if minimal_headers:
+        headers = checker_headers(auth_token)
+    else:
+        headers = identity.rest_headers(
+            auth_token,
+            include_cookies=True,
+            include_fingerprint=True,
+            json_body=True,
+        )
     payload = compact_json({"key": handoff_key}).encode("utf-8")
     raw = _request_with_retries(
         identity,
@@ -423,6 +428,7 @@ def handoff_identity(
     retries: int = 2,
     sleep: Callable[[float], None] = time.sleep,
     api_base: str = DISCORD_API_BASE,
+    source_minimal_headers: bool = False,
 ) -> HandoffResult:
     created = create_handoff_token(
         source_identity,
@@ -434,6 +440,7 @@ def handoff_identity(
         retries=retries,
         sleep=sleep,
         api_base=api_base,
+        minimal_headers=source_minimal_headers,
     )
     return exchange_handoff_token(
         target_identity,

@@ -8,6 +8,7 @@ import uuid
 from typing import Any, Optional
 
 from .catalog import ALIASES, PROFILES, get_profile, list_profiles
+from .checker import DEFAULT_CHECKER_USER_AGENT, check_token
 from .detect import detect_all
 from .fetch import fetch_identity_seed, refresh_profile
 from .handoff import (
@@ -97,11 +98,14 @@ def _make_identity(args: argparse.Namespace) -> Identity:
     return _make_identity_for(args.profile, args)
 
 
-def _require_live_confirm(args: argparse.Namespace) -> bool:
+def _require_live_confirm(
+    args: argparse.Namespace, *, command: str = "handoff commands"
+) -> bool:
     if getattr(args, "confirm_live", False):
         return True
+    verb = "send" if command.endswith("commands") else "sends"
     print(
-        "error: handoff commands send live Discord requests; pass --confirm-live",
+        f"error: {command} {verb} live Discord requests; pass --confirm-live",
         file=sys.stderr,
     )
     return False
@@ -216,12 +220,44 @@ def cmd_detect(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check(args: argparse.Namespace) -> int:
+    if not _require_live_confirm(args, command="check"):
+        return 2
+    result = check_token(
+        args.token,
+        user_agent=args.user_agent,
+        locale=args.locale,
+        timeout=args.timeout,
+    )
+    if args.json:
+        print(json.dumps(result.as_dict(), indent=2, ensure_ascii=False))
+    elif result.ok:
+        user = result.user
+        print(f"status: {result.status} (ok)")
+        print(f"user: {user.get('username', '')} ({user.get('id', '')})")
+        if user.get("global_name"):
+            print(f"global_name: {user['global_name']}")
+    else:
+        print(f"status: {result.status} (failed)")
+        if result.error:
+            print(f"error: {result.error}")
+        if result.code is not None:
+            print(f"code: {result.code}")
+        if result.retry_after is not None:
+            print(f"retry_after: {result.retry_after}")
+    return 0 if result.ok else 1
+
+
 def cmd_handoff_create(args: argparse.Namespace) -> int:
     if not _require_live_confirm(args):
         return 2
     identity = _make_identity(args)
     token = create_handoff_token(
-        identity, args.token, key=args.key, backend=args.tls_backend
+        identity,
+        args.token,
+        key=args.key,
+        backend=args.tls_backend,
+        minimal_headers=args.minimal_headers,
     )
     data: dict[str, Any] = {
         "profile": identity.profile.id,
@@ -269,6 +305,7 @@ def cmd_handoff_flow(args: argparse.Namespace) -> int:
         args.token,
         key=key,
         backend=args.tls_backend,
+        source_minimal_headers=args.minimal_headers,
     )
     data: dict[str, Any] = {
         "source_profile": source_identity.profile.id,
@@ -436,6 +473,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_detect = sub.add_parser("detect", help="detect local browser/desktop versions")
     p_detect.set_defaults(func=cmd_detect)
 
+    p_check = sub.add_parser(
+        "check",
+        help="check a token with minimal headers (no X-Super-Properties)",
+    )
+    p_check.add_argument("--token", required=True, help="token to check (never printed)")
+    p_check.add_argument(
+        "--user-agent",
+        default=DEFAULT_CHECKER_USER_AGENT,
+        help="User-Agent for the minimal checker request",
+    )
+    p_check.add_argument("--locale", default="en-US", help="locale for the checker headers")
+    p_check.add_argument("--timeout", type=float, default=20.0)
+    p_check.add_argument("--json", action="store_true", help="print JSON result")
+    p_check.add_argument(
+        "--confirm-live", action="store_true", help="confirm live Discord request"
+    )
+    p_check.set_defaults(func=cmd_check)
+
     p_handoff = sub.add_parser(
         "handoff", help="REST-only /auth/handoff create and exchange"
     )
@@ -447,6 +502,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_h_create.add_argument("profile")
     p_h_create.add_argument("--token", required=True, help="source account token")
     p_h_create.add_argument("--key", help="handoff key (default: random UUID)")
+    p_h_create.add_argument(
+        "--minimal-headers",
+        action="store_true",
+        help="create with minimal checker headers (no X-Super-Properties)",
+    )
     p_h_create.add_argument("--show-token", action="store_true", help="do not redact tokens")
     p_h_create.add_argument("--show-cookies", action="store_true")
     p_h_create.add_argument(
@@ -480,6 +540,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_h_flow.add_argument("target_profile")
     p_h_flow.add_argument("--token", required=True, help="source account token")
     p_h_flow.add_argument("--key", help="handoff key (default: random UUID)")
+    p_h_flow.add_argument(
+        "--minimal-headers",
+        action="store_true",
+        help="create with minimal checker headers (no X-Super-Properties)",
+    )
     p_h_flow.add_argument("--show-token", action="store_true", help="do not redact tokens")
     p_h_flow.add_argument("--show-cookies", action="store_true")
     p_h_flow.add_argument(
